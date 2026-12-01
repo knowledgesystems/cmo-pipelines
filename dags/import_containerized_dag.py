@@ -132,9 +132,18 @@ IMPORTER = "public"
 GET_DB_IN_PROD_SCRIPT       = f"{SCRIPTS_DIR}/get_database_currently_in_production.sh"
 
 # Both environments' config files live in the pipelines-credentials secret under
-# env-prefixed keys; params.target ('containerized' or 'public') selects the set.
+# env-prefixed keys; params.target selects the set. Triage keeps the filenames
+# import_triage_dag already reads on pipelines3.
 def _manage_props_path(env: str) -> str:
+    if env == "triage":
+        return f"{CREDS_DIR}/manage_triage_clickhouse_database_update_tools.properties"
     return f"{CREDS_DIR}/{env}.manage.properties"
+
+
+def _color_swap_path(env: str) -> str:
+    if env == "triage":
+        return f"{CREDS_DIR}/triage-db-color-swap-config.yaml"
+    return f"{CREDS_DIR}/{env}.color-swap.yaml"
 
 S3_MOUNT_PATH = "/mnt/s3-data"
 
@@ -219,7 +228,7 @@ def _run_management_script(script, target):
     env = os.environ.copy()
     env.pop("AWS_ROLE_ARN", None)
     env.pop("AWS_WEB_IDENTITY_TOKEN_FILE", None)
-    config_path = f"{CREDS_DIR}/{target}.color-swap.yaml"
+    config_path = _color_swap_path(target)
     if script == "airflow-transfer-deployment.sh" and target == "public":
         import shlex
         import yaml
@@ -328,8 +337,8 @@ _DEFAULT_ARGS = {
 
 
 def _activate_standby_properties(env: str) -> str:
-    """Determine the standby color for the given environment ('containerized' or
-    'public') and copy the matching application.properties + derived-table SQL into
+    """Determine the standby color for the given environment ('containerized',
+    'public', or 'triage') and copy the matching application.properties + derived-table SQL into
     /tmp, pointing PORTAL_HOME and the CLICKHOUSE_* env vars at the standby database.
 
     Calls get_database_currently_in_production.sh from the cbioportal-core scripts
@@ -396,11 +405,12 @@ def _activate_standby_properties(env: str) -> str:
         "target": Param(
             "public",
             type="string",
-            enum=["containerized", "public", "public_v7"],
+            enum=["containerized", "public", "public_v7", "triage"],
             values_display={
                 "containerized": "Containerized test",
                 "public": "Public",
                 "public_v7": "HGNC preview",
+                "triage": "Triage",
             },
             description="Choose the portal to update. Selecting Public promotes the import to www.cbioportal.org when the traffic transfer runs.",
             title="Target",
@@ -418,7 +428,7 @@ def _activate_standby_properties(env: str) -> str:
             examples=list(S3_SOURCES),
             items={"type": "string", "enum": list(S3_SOURCES)},
             uniqueItems=True,
-            description=f"Leave empty for the target default: HGNC uses {HGNC_BUCKET}; public and test use {DEFAULT_BUCKET}. Select buckets here to override the default.",
+            description=f"Leave empty for the target default: HGNC uses {HGNC_BUCKET}; public, triage, and test use {DEFAULT_BUCKET}. Select buckets here to override the default.",
             title="Buckets to Search (defaults by target)",
         ),
         "skip_tasks": Param(
@@ -488,7 +498,8 @@ def import_containerized_dag():
         _start_write_stage(stage, params, ti)
         if params["target"] == "public_v7":
             return hgnc.clone(_hgnc_plan(ti))
-        _run_and_stream([f"{SCRIPTS_DIR}/airflow-clone-db.sh", IMPORTER,
+        importer = "triage" if params["target"] == "triage" else IMPORTER
+        _run_and_stream([f"{SCRIPTS_DIR}/airflow-clone-db.sh", importer,
                          SCRIPTS_DIR, _manage_props_path(params["target"])], check=True, timeout=None)
 
     @task(executor_config=executor_config("validate"))
@@ -650,7 +661,7 @@ def import_containerized_dag():
             _run_and_stream(
                 ["bash", "-c", "unset AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE; " + _script(
                     "airflow-verify-management.sh", SCRIPTS_DIR, _manage_props_path(target),
-                    f"{CREDS_DIR}/{target}.color-swap.yaml")],
+                    _color_swap_path(target))],
                 check=True,
             )
 

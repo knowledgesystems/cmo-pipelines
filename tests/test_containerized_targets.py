@@ -39,7 +39,7 @@ class ContainerizedTargetsTest(unittest.TestCase):
         from airflow.providers.cncf.kubernetes.pod_generator import PodGenerator
         from copy import deepcopy
         for task in self.dag.tasks:
-            for target in ("containerized", "public", "public_v7"):
+            for target in ("containerized", "public", "public_v7", "triage"):
                 with self.subTest(task=task.task_id, target=target):
                     pod = deepcopy(task.executor_config["pod_override"])
                     self.assertFalse(pod.spec.volumes)
@@ -105,7 +105,7 @@ class ContainerizedTargetsTest(unittest.TestCase):
         self.assertEqual(target_buckets("public_v7", None), [HGNC_BUCKET])
         self.assertEqual(target_buckets("public_v7", []), [HGNC_BUCKET])
         self.assertEqual(target_buckets("public_v7", [HGNC_BUCKET]), [HGNC_BUCKET])
-        for target in ("public", "containerized"):
+        for target in ("public", "containerized", "triage"):
             self.assertEqual(target_buckets(target, []), [DEFAULT_BUCKET])
             self.assertEqual(target_buckets(target, ["cdsi-testing"]), ["cdsi-testing"])
             self.assertEqual(target_buckets(target, [HGNC_BUCKET]), [HGNC_BUCKET])
