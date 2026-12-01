@@ -131,9 +131,15 @@ SCRIPTS_DIR = "/data/portal-cron/scripts"
 IMPORTER = "public"
 GET_DB_IN_PROD_SCRIPT       = f"{SCRIPTS_DIR}/get_database_currently_in_production.sh"
 
-# Both environments' config files live in the pipelines-credentials secret under
-# env-prefixed keys; params.target selects the set. Triage keeps the filenames
-# import_triage_dag already reads on pipelines3.
+# pipelines-credentials has a config set for each of containerized, public, and triage.
+# The target name is the key prefix:
+#   {target}.application.properties.blue
+#   {target}.application.properties.green
+#   {target}.clickhouse.sql
+# containerized and public also use {target}.manage.properties and
+# {target}.color-swap.yaml. Triage uses
+# manage_triage_clickhouse_database_update_tools.properties and
+# triage-db-color-swap-config.yaml.
 def _manage_props_path(env: str) -> str:
     if env == "triage":
         return f"{CREDS_DIR}/manage_triage_clickhouse_database_update_tools.properties"
