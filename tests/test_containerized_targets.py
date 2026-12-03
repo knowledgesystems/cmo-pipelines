@@ -45,6 +45,18 @@ class ContainerizedTargetsTest(unittest.TestCase):
                     self.assertFalse(pod.spec.volumes)
                     specs = json.loads(pod.metadata.annotations["cbioportal.org/import-worker-profiles"])
                     profile = specs["public_v7" if target == "public_v7" else "public"]
+                    # The deployed hook assigns .spec and drops profile metadata.
+                    scheduled = deepcopy(pod)
+                    scheduled.spec = PodGenerator.reconcile_pods(
+                        scheduled, PodGenerator.deserialize_model_dict(profile)).spec
+                    long_database_task = task.task_id in {
+                        "clone_live_database_into_standby",
+                        "import_into_standby_database",
+                        "create_derived_tables_in_standby_database",
+                    }
+                    self.assertEqual(
+                        scheduled.metadata.annotations.get("karpenter.sh/do-not-disrupt"),
+                        "true" if long_database_task else None)
                     pod = PodGenerator.reconcile_pods(pod, PodGenerator.deserialize_model_dict(profile))
                     secret_names = {v.secret.secret_name for v in pod.spec.volumes if v.secret}
                     hgnc = target == "public_v7"

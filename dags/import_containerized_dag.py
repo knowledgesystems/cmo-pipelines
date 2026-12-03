@@ -457,7 +457,7 @@ def import_containerized_dag():
             return hgnc.verify_portal(_hgnc_plan(ti))
         _run_management_script("airflow-verify-management.sh", params["target"])
 
-    @task(executor_config=executor_config("infra"))
+    @task(executor_config=executor_config("infra", do_not_disrupt=True))
     def clone_live_database_into_standby(params=None, ti=None):
         stage = "clone_live_database_into_standby"
         _start_write_stage(stage, params, ti)
@@ -540,7 +540,7 @@ def import_containerized_dag():
         logging.info("Studies passing validation: %s", valid)
         return valid
 
-    @task(executor_config=executor_config("import"), trigger_rule=TriggerRule.NONE_FAILED)
+    @task(executor_config=executor_config("import", do_not_disrupt=True), trigger_rule=TriggerRule.NONE_FAILED)
     def import_into_standby_database(valid_studies: list[str], params: dict | None = None, ti=None):
         _start_write_stage("import_into_standby_database", params, ti)
         if params["target"] == "public_v7":
@@ -581,7 +581,7 @@ def import_containerized_dag():
         if failed:
             raise Exception(f"Import failed for {len(failed)} study/studies: {failed}")
 
-    @task(executor_config=executor_config("import"), trigger_rule=TriggerRule.NONE_FAILED)
+    @task(executor_config=executor_config("import", do_not_disrupt=True), trigger_rule=TriggerRule.NONE_FAILED)
     def create_derived_tables_in_standby_database(valid_studies: list[str], params: dict | None = None, ti=None):
         _start_write_stage("create_derived_tables_in_standby_database", params, ti)
         reports = Path(_hgnc_plan(ti)["report_dir"]) if params["target"] == "public_v7" else None
