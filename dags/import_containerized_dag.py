@@ -15,9 +15,7 @@ from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from dags.public_rollout import (checked_path, read_manifest, sha256,
-                                reference_input, study_input,
-                                validation_command, standby_target)
+from dags.public_rollout import standby_target
 
 from dags import public_v7_runtime as hgnc
 from dags.public_v7_workers import CMO as HGNC_CMO
@@ -151,25 +149,6 @@ def _color_swap_path(env: str) -> str:
         return f"{CREDS_DIR}/triage-db-color-swap-config.yaml"
     return f"{CREDS_DIR}/{env}.color-swap.yaml"
 
-S3_MOUNT_PATH = "/mnt/s3-data"
-
-
-def _public_reference_manifest():
-    # Use only the reference and validator metadata from the published snapshot.
-    return read_manifest(
-        checked_path(S3_MOUNT_PATH, 'staging/_batches/public-impact-20261124-02b25cc/manifest.json'),
-        '4b63273a9fc80307cd66ea33225c7f678f468838d3faabdfc9dfe604d86b1966',
-    )
-
-
-def _public_study_entries(ti):
-    return ti.xcom_pull(task_ids='verify_studies_exist', key='public_study_entries')
-
-
-def _input_root(entry):
-    return bucket_mount(entry.get('bucket', DEFAULT_BUCKET))
-
-
 def _validate_skips(params):
     # Fail fast on typos: a misspelled skip_tasks entry would silently NOT skip
     # its task, which for transfer_deployment_color means an unintended traffic swap.
@@ -190,20 +169,9 @@ def _hgnc_plan(ti):
 
 @contextmanager
 def _pinned_inputs(target, ti, importing=False):
-    if target == "public_v7":
-        plan = _hgnc_plan(ti)
-        with hgnc.seeded_references(plan, importing) as refs:
-            yield refs, partial(hgnc.selected_input, plan), Path(plan["report_dir"])
-    else:
-        manifest = _public_reference_manifest()
-        entries = _public_study_entries(ti)
-
-        def open_study(study_id):
-            entry = entries[study_id]
-            return study_input(_input_root(entry), entry)
-
-        with reference_input(_input_root(manifest["references"]), manifest, Path(IMPORT_SCRIPT_PATH).parent) as refs:
-            yield refs, open_study, None
+    plan = _hgnc_plan(ti)
+    with hgnc.seeded_references(plan, importing) as refs:
+        yield refs, partial(hgnc.selected_input, plan), Path(plan["report_dir"])
 
 
 @contextmanager
@@ -479,18 +447,7 @@ def import_containerized_dag():
             plan = hgnc.prepare(study_ids, dag_run.run_id, K8S_IMAGE_VALIDATE, HGNC_CMO)
             ti.xcom_push(key="hgnc_plan", value=plan)
             return list(plan["studies"])
-        resolved = resolve_studies(study_ids, buckets)
-        if (params or {}).get('target') == 'public':
-            entries = {}
-            for source in resolved:
-                bucket, study_id = parse_study_source(source)
-                key = f'{study_id}.tar.gz'
-                archive = checked_path(bucket_mount(bucket), key)
-                if not archive.is_file():
-                    raise AirflowException(f'Public imports require a study archive: {key}')
-                entries[source] = dict(study_id=study_id, bucket=bucket, key=key, sha256=sha256(archive))
-            ti.xcom_push(key='public_study_entries', value=entries)
-        return resolved
+        return resolve_studies(study_ids, buckets)
 
     @task(executor_config=executor_config("infra"))
     def verify_cluster_state(params=None, ti=None):
@@ -512,22 +469,26 @@ def import_containerized_dag():
     def pull_and_validate_study(study_id: str, params: dict | None = None, ti=None) -> str | None:
         import pathlib
 
-        if params["target"] in ("public", "public_v7"):
+        if params["target"] == "public_v7":
             with _pinned_inputs(params["target"], ti) as (refs, open_study, reports):
                 name = parse_study_source(study_id)[1]
-                log_dir = (reports / (name + ".validation") if reports else Path("/tmp/validate_logs") / name)
+                log_dir = reports / (name + ".validation")
                 log_dir.mkdir(parents=True, exist_ok=True)
                 with open_study(study_id) as study:
-                    result = _run_and_stream(validation_command(
-                        sys.executable, Path(IMPORT_SCRIPT_PATH).parent, study, refs, log_dir / "report.html"),
-                        log_path=reports / (name + ".validation.log") if reports else None)
+                    result = _run_and_stream(
+                        [sys.executable, str(Path(IMPORT_SCRIPT_PATH).parent / "validateData.py"),
+                         "-s", str(study), "-p", str(refs), "--html", str(log_dir / "report.html"), "-v"],
+                        log_path=reports / (name + ".validation.log"))
             if result.returncode not in (0, 3):
                 raise AirflowException(f"Selected study {study_id} failed pinned validation: {result.returncode}")
             return study_id
 
+        strict = params["target"] == "public"
         try:
             local_dir = _study_data_path(study_id)
             if local_dir is None:
+                if strict:
+                    raise AirflowException(f"Selected study {study_id} was not found")
                 return None
 
             log_dir = f"/tmp/validate_logs/{parse_study_source(study_id)[1]}"
@@ -539,19 +500,29 @@ def import_containerized_dag():
                 logging.info("=== Validation log: %s ===\n%s", log_file.name, log_file.read_text())
             if result.returncode not in (0, 3):
                 logging.error("Validation failed for %s (exit %d)", study_id, result.returncode)
+                if strict:
+                    raise AirflowException(f"Selected study {study_id} failed validation: {result.returncode}")
                 return None
             return study_id
+        except AirflowException:
+            raise
         except Exception as e:
             logging.error("Validation failed for %s: %s", study_id, e)
+            if strict:
+                raise AirflowException(f"Selected study {study_id} failed validation: {e}") from e
             return None
 
     @task(executor_config=executor_config("infra"))
     def collect_valid_studies(results: list, params: dict | None = None, ti=None) -> list[str]:
-        if params["target"] in ("public", "public_v7"):
-            expected = (_hgnc_plan(ti)["studies"] if params["target"] == "public_v7"
-                        else _public_study_entries(ti))
+        if params["target"] == "public_v7":
+            expected = _hgnc_plan(ti)["studies"]
             results = list(results or [])
             if not results or len(results) != len(expected) or set(results) != set(expected):
+                raise AirflowException("Every selected public study must pass validation")
+            return results
+        if params["target"] == "public":
+            results = list(results or [])
+            if not results or any(study_id is None for study_id in results):
                 raise AirflowException("Every selected public study must pass validation")
             return results
         valid = [sid for sid in (results or []) if sid is not None]
@@ -566,7 +537,7 @@ def import_containerized_dag():
     @task(executor_config=executor_config("import"), trigger_rule=TriggerRule.NONE_FAILED)
     def import_into_standby_database(valid_studies: list[str], params: dict | None = None, ti=None):
         _start_write_stage("import_into_standby_database", params, ti)
-        if params["target"] in ("public", "public_v7"):
+        if params["target"] == "public_v7":
             with _pinned_inputs(params["target"], ti, importing=True) as (refs, open_study, reports):
                 with _standby_environment(params["target"], ti) as (env, _):
                     for study_id in valid_studies:

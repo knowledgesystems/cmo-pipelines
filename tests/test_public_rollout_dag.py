@@ -9,10 +9,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
-from dags import public_rollout
-from dags.study_sources import DEFAULT_BUCKET, bucket_mount, parse_study_source, target_buckets
+from dags.study_sources import DEFAULT_BUCKET, parse_study_source, target_buckets
 
 
 class TaskTests(unittest.TestCase):
@@ -29,7 +28,7 @@ class TaskTests(unittest.TestCase):
                    _pod_override=lambda **kwargs: kwargs)
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), env)
         for name in ('_POD_OVERRIDE_VALIDATE', '_POD_OVERRIDE_IMPORT'):
-            self.assertEqual(env[name]['image'], 'ghcr.io/cbioportal/containerized-importer-core@sha256:b0b9f7b30db842a20dfbf145aeadaeb04419e6854b4a6b8c4633948219e83d98')
+            self.assertEqual(env[name]['image'], 'ghcr.io/cbioportal/containerized-importer-core@sha256:c7677619303911d726fa900c5210ba01819d5f9d0c73c6691f22ad4b61fa145d')
         validation_env = {v.name: v.value for v in env['_POD_OVERRIDE_VALIDATE']['env']}
         import_env = {v.name: v.value for v in env['_POD_OVERRIDE_IMPORT']['env']}
         self.assertNotIn('JAVA_TOOL_OPTIONS', validation_env)
@@ -41,8 +40,8 @@ class TaskTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / 'dags/import_containerized_dag.py'
         tree = ast.parse(source.read_text())
         nodes = []
-        wanted = {'_validate_skips', '_public_reference_manifest', 'pull_and_validate_study',
-                  '_public_study_entries', '_input_root', '_pinned_inputs', '_standby_environment',
+        wanted = {'_validate_skips', 'pull_and_validate_study',
+                  '_pinned_inputs', '_standby_environment',
                   'collect_valid_studies', 'import_into_standby_database',
                   'create_derived_tables_in_standby_database', 'verify_studies_exist'}
         for node in ast.walk(tree):
@@ -50,43 +49,25 @@ class TaskTests(unittest.TestCase):
                 node.decorator_list = [d for d in node.decorator_list if isinstance(d, ast.Name) and d.id == "contextmanager"]
                 nodes.append(node)
         self.assertEqual(len(nodes), len(wanted))
-        @contextmanager
-        def references(*args):
-            yield Path('/references')
-        @contextmanager
-        def study(*args):
-            yield Path('/study')
         self.env = dict(Path=Path, AirflowException=RuntimeError, contextmanager=contextmanager,
-                        logging=logging, target_buckets=target_buckets, _start_write_stage=Mock(),
+                        logging=logging, os=os, target_buckets=target_buckets, _start_write_stage=Mock(),
                         sys=SimpleNamespace(executable='python'),
                         VALIDATE_SCRIPT_PATH='/importer/validateStudies.py',
-                        IMPORT_SCRIPT_PATH='/importer/metaImport.py', S3_MOUNT_PATH='/s3',
-                        selected_entries=public_rollout.selected_entries,
+                        IMPORT_SCRIPT_PATH='/importer/metaImport.py',
                         parse_study_source=parse_study_source, DEFAULT_BUCKET=DEFAULT_BUCKET,
-                        bucket_mount=bucket_mount,
-                        validation_command=public_rollout.validation_command,
-                        reference_input=references, study_input=study,
                         _skip_if_requested=Mock(), _activate_standby_properties=Mock(),
+                        _study_data_path=Mock(return_value='/tmp/study'),
                         _run_and_stream=Mock(return_value=SimpleNamespace(returncode=0)))
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), self.env)
-        self.manifest = dict(selected_study_ids=['study'], references={}, studies=[dict(study_id='study',
-            key='study.tar.gz', sha256='a' * 64, status='passed', validator_exit_code=0)])
-        self.env['_public_reference_manifest'] = Mock(return_value=self.manifest)
-        self.env['_public_study_entries'] = Mock(return_value={'study': self.manifest['studies'][0]})
 
-    def test_public_preflight_pins_selected_archive_without_manifest_parameters(self):
-        from tempfile import TemporaryDirectory
-        with TemporaryDirectory() as tmp:
-            archive = Path(tmp) / 'study.tar.gz'
-            archive.write_bytes(b'selected archive')
-            source = f's3://{DEFAULT_BUCKET}/study'
-            self.env.update(search_buckets=list, resolve_studies=Mock(return_value=[source]),
-                            bucket_mount=lambda bucket: Path(tmp), SKIPPABLE_TASK_IDS=[],
-                            checked_path=public_rollout.checked_path, sha256=public_rollout.sha256)
-            ti = Mock()
-            self.assertEqual(self.env['verify_studies_exist'](['study'], {'target': 'public'}, ti), [source])
-            entry = ti.xcom_push.call_args.kwargs['value'][source]
-            self.assertEqual(entry['sha256'], public_rollout.sha256(archive))
+    def test_public_resolves_bucket_studies_without_a_manifest(self):
+        source = f's3://{DEFAULT_BUCKET}/study'
+        self.env.update(resolve_studies=Mock(return_value=[source]), SKIPPABLE_TASK_IDS=[])
+        ti = Mock()
+        self.assertEqual(
+            self.env['verify_studies_exist'](['study'], {'target': 'public', 'buckets': []}, ti),
+            [source])
+        ti.xcom_push.assert_not_called()
 
     def test_command_streaming_and_timeout(self):
         source = Path(__file__).resolve().parents[1] / 'dags/import_containerized_dag.py'
@@ -100,19 +81,19 @@ class TaskTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             env['_run_and_stream']([sys.executable, '-c', 'import time; time.sleep(10)'], timeout=0.1)
 
-    def test_collection_cannot_drop_a_preselected_study(self):
+    def test_public_cannot_drop_a_selected_study(self):
         with self.assertRaisesRegex(RuntimeError, 'Every selected'):
-            self.env['collect_valid_studies']([None], params={'target': 'public'})
+            self.env['collect_valid_studies'](['study', None], {'target': 'public'})
         self.assertEqual(['study'], self.env['collect_valid_studies'](['study'], {'target': 'public'}))
 
-    def test_import_uses_references_and_failure_is_not_ignored(self):
+    def test_public_import_reads_the_study_without_the_reference_bundle(self):
         self.env['import_into_standby_database'](['study'], {'target': 'public'})
         command = self.env['_run_and_stream'].call_args.args[0]
-        self.assertNotIn('-n', command)
-        self.assertIn('-p', command)
-        self.assertNotIn('--oncotree-file', command)
+        self.assertEqual(command[1], '/importer/metaImport.py')
+        self.assertIn('-n', command)
+        self.assertNotIn('-p', command)
         self.env['_run_and_stream'].return_value.returncode = 1
-        with self.assertRaisesRegex(RuntimeError, 'Validator-passing study failed import'):
+        with self.assertRaisesRegex(Exception, 'Import failed'):
             self.env['import_into_standby_database'](['study'], {'target': 'public'})
 
     def test_marks_only_imported_ids_available_after_rebuild(self):
@@ -145,20 +126,15 @@ class TaskTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'before transferring traffic'):
             self.env['_validate_skips']({'skip_tasks': [task_id]})
 
-    def test_reference_failure_prevents_importer_activation(self):
-        self.env['reference_input'] = Mock(side_effect=ValueError('Reference mismatch'))
-        with self.assertRaisesRegex(ValueError, 'Reference mismatch'):
-            self.env['import_into_standby_database'](['study'], {'target': 'public'})
-        self.env['_activate_standby_properties'].assert_not_called()
-        self.env['_run_and_stream'].assert_not_called()
-
-    def test_validation_failure_cannot_filter_out_a_selected_study(self):
-        with patch.object(Path, 'mkdir'):
-            self.env['_run_and_stream'].return_value.returncode = 3
-            self.assertEqual('study', self.env['pull_and_validate_study']('study', {'target': 'public'}))
-            self.env['_run_and_stream'].return_value.returncode = 1
-            with self.assertRaisesRegex(RuntimeError, 'Selected study'):
-                self.env['pull_and_validate_study']('study', {'target': 'public'})
+    def test_public_validation_reads_the_study_and_a_failure_stops_the_run(self):
+        self.env['_run_and_stream'].return_value.returncode = 0
+        self.assertEqual('study', self.env['pull_and_validate_study']('study', {'target': 'public'}))
+        command = self.env['_run_and_stream'].call_args.args[0]
+        self.assertEqual(command[1], '/importer/validateStudies.py')
+        self.assertNotIn('-p', command)
+        self.env['_run_and_stream'].return_value.returncode = 1
+        with self.assertRaisesRegex(RuntimeError, 'failed validation'):
+            self.env['pull_and_validate_study']('study', {'target': 'public'})
 
 
 if __name__ == '__main__':
