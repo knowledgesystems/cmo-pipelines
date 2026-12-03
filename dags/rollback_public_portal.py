@@ -38,6 +38,7 @@ _ROLLBACK_PUBLIC_CONFIG = ImporterConfig(
         ),
     },
     wire_dependencies=_wire,
+    verify_go_snapshot=False,
 )
 
 globals()[_ROLLBACK_PUBLIC_CONFIG.dag_id] = build_import_dag(_ROLLBACK_PUBLIC_CONFIG)

@@ -84,6 +84,9 @@ class ImporterConfig:
     wire_dependencies: WireDependencies
     pool: Optional[str] = None
     schedule_interval: Optional[str] = None
+    # False for rollbacks: they import nothing and often run right after a swap, before
+    # cbioportal-go's mirror has followed it, so verify-management-state.sh skips its go check.
+    verify_go_snapshot: bool = True
 
 
 def _script(scripts_dir: str, script_name: str, *args: object, source_automation_env: bool = False) -> str:
@@ -191,6 +194,7 @@ def build_import_dag(config: ImporterConfig) -> DAG:
                 scripts_dir,
                 db_properties_filepath,
                 color_swap_config_filepath,
+                *(() if config.verify_go_snapshot else ("--skip-go-snapshot-check",)),
             ),
             "verify_import_not_in_progress": f"""
                 source {scripts_dir}/automation-environment.sh

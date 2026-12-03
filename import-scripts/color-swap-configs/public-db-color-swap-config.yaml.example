@@ -45,6 +45,17 @@ deployment_to_yaml_filepath_map:
 # at 0), and the color under db_status_configmap_key in the
 # cbioportal-db-status ConfigMap (db_status_configmap_name, the default).
 db_status_configmap_key: public_db.active_color
+# A third check, for configs without hosts : cbioportal-go, which serves the
+# public hosts, must serve the same color. go serves its own copy of the live
+# color, made by a mirror job that follows each swap within minutes. Until it
+# has (or when the mirror fails), users see an older import, and
+# verify-management-state.sh stops imports. The mirror records what go serves
+# under go_snapshot_configmap_key in the go_snapshot_configmap_name ConfigMap
+# (these are the defaults), as "<color> <import completed at>". Turn this on
+# once that key exists. Rollbacks skip this check.
+go_snapshot_check: true
+go_snapshot_configmap_name: cbioportal-go-active
+go_snapshot_configmap_key: SOURCE_SNAPSHOT
 replica_ready_check_pause_seconds: 20
 replica_ready_check_max_checkcount: 30
 temp_dir_path: /data/portal-cron/tmp/import-cron-public
