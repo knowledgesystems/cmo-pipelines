@@ -114,3 +114,38 @@ function read_map_from_yaml() {
         exit 1
     fi
 }
+
+#######################################
+# Like read_map_from_yaml, but a missing (or null) element or an empty map is allowed and
+# returns an empty global array
+# Gobals:
+#   YQ_BINARY
+#   a global variable with a name provided by the caller
+# Arguments:
+#   the name of a global variable to return the retrieved key/value pairs in
+#   filepath to the config file
+#   yq element_path specifier to find the dictionary of key/value pairs
+# Side effects:
+#   process terminated on error (element present but not a map)
+#######################################
+function read_optional_map_from_yaml() {
+    local dest_var="$1"
+    local filepath="$2"
+    local element_path="$3"
+    exit_with_error_if_yq_unavailable
+    local type
+    type=$("$YQ_BINARY" -r "$element_path | type" "$filepath")
+    local length=0
+    if [ "$type" == "!!map" ] ; then
+        length=$("$YQ_BINARY" -r "$element_path | length" "$filepath")
+    elif [ "$type" != "!!null" ] ; then
+        echo "Error : expected map at '$element_path' in $filepath" >&2
+        exit 1
+    fi
+    if [ "$length" == "0" ] ; then
+        unset "$dest_var"
+        declare -gA "$dest_var"
+        return 0
+    fi
+    read_map_from_yaml "$dest_var" "$filepath" "$element_path"
+}

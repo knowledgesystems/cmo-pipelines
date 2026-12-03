@@ -7,6 +7,8 @@
 #
 # the main steps executed will be:
 # - capture the production situation (green or blue in use) from the ingress rules in the production cluster
+#   (or, when the config lists no hosts, from the deployment replica counts and the cbioportal-db-status
+#   ConfigMap, which must agree)
 # - capture the current database color according to the management database table
 # - exit with error if they differ
 
@@ -14,6 +16,8 @@ declare -a BLUE_SERVICE_LIST=()
 declare -a GREEN_SERVICE_LIST=()
 declare -A HOST_TO_INGRESS_NAME_MAP=()
 declare -A HOST_TO_INGRESS_TYPE_MAP=()
+declare -A DEPLOYMENT_TO_FULL_REPLICA_COUNT_MAP=()
+ROUTING_ENABLED="true"
 
 #######################################
 # Load needed config properties into global variables
@@ -27,6 +31,12 @@ declare -A HOST_TO_INGRESS_TYPE_MAP=()
 #   HOST_TO_INGRESS_TYPE_MAP the type of each ingress resource mapped (either 'ingress' or 'ingressroute')
 #   BLUE_SERVICE_LIST an array holding all the blue deployment/service names connected to a database
 #   GREEN_SERVICE_LIST an array holding all the green deployment/service names connected to a database
+#   ROUTING_ENABLED 'false' when the host maps are absent or empty (the color swap does not change routing)
+#   DEPLOYMENT_TO_FULL_REPLICA_COUNT_MAP (only read when ROUTING_ENABLED is 'false')
+#   DB_STATUS_CONFIGMAP_NAME the ConfigMap holding the active color (only when ROUTING_ENABLED is 'false',
+#           optional, default cbioportal-db-status)
+#   DB_STATUS_CONFIGMAP_KEY the data key in that ConfigMap for this database, e.g. public_db.active_color
+#           (required when ROUTING_ENABLED is 'false')
 #   UPDATES_DISABLED when this is not 'false', verify-management-state.sh will exit early with a failure code
 # Arguments:
 #   none
@@ -47,8 +57,23 @@ function load_color_swap_config() {
     SERVICE_ACCOUNT=$(read_scalar_from_yaml "$COLOR_SWAP_CONFIG_FILEPATH" '.service_account')
     CLUSTER_KUBECONFIG=$(read_scalar_from_yaml "$COLOR_SWAP_CONFIG_FILEPATH" '.cluster_cfg')
     TEMP_DIR_PATH=$(read_scalar_from_yaml "$COLOR_SWAP_CONFIG_FILEPATH" '.temp_dir_path')
-    read_map_from_yaml HOST_TO_INGRESS_NAME_MAP "$COLOR_SWAP_CONFIG_FILEPATH" '.host_to_ingress_name_map'
-    read_map_from_yaml HOST_TO_INGRESS_TYPE_MAP "$COLOR_SWAP_CONFIG_FILEPATH" '.host_to_ingress_type_map'
+    read_optional_map_from_yaml HOST_TO_INGRESS_NAME_MAP "$COLOR_SWAP_CONFIG_FILEPATH" '.host_to_ingress_name_map'
+    read_optional_map_from_yaml HOST_TO_INGRESS_TYPE_MAP "$COLOR_SWAP_CONFIG_FILEPATH" '.host_to_ingress_type_map'
+    if [ "${#HOST_TO_INGRESS_NAME_MAP[@]}" -eq 0 ] && [ "${#HOST_TO_INGRESS_TYPE_MAP[@]}" -eq 0 ] ; then
+        ROUTING_ENABLED="false"
+    elif [ "${#HOST_TO_INGRESS_NAME_MAP[@]}" -eq 0 ] || [ "${#HOST_TO_INGRESS_TYPE_MAP[@]}" -eq 0 ] ; then
+        echo "Error : host_to_ingress_name_map and host_to_ingress_type_map in $COLOR_SWAP_CONFIG_FILEPATH must be both present with entries or both absent/empty" >&2
+        exit 1
+    fi
+    if [ "$ROUTING_ENABLED" == "false" ] ; then
+        read_map_from_yaml DEPLOYMENT_TO_FULL_REPLICA_COUNT_MAP "$COLOR_SWAP_CONFIG_FILEPATH" '.deployment_to_full_replica_count_map'
+        DB_STATUS_CONFIGMAP_KEY=$(read_scalar_from_yaml "$COLOR_SWAP_CONFIG_FILEPATH" '.db_status_configmap_key')
+        DB_STATUS_CONFIGMAP_NAME=$("$YQ_BINARY" -r '.db_status_configmap_name // "cbioportal-db-status"' "$COLOR_SWAP_CONFIG_FILEPATH")
+        if [ -z "$DB_STATUS_CONFIGMAP_KEY" ] ; then
+            echo "Error : db_status_configmap_key is required in $COLOR_SWAP_CONFIG_FILEPATH when no hosts are configured" >&2
+            exit 1
+        fi
+    fi
     read_array_from_yaml BLUE_SERVICE_LIST "$COLOR_SWAP_CONFIG_FILEPATH" '.blue_deployment_list'
     read_array_from_yaml GREEN_SERVICE_LIST "$COLOR_SWAP_CONFIG_FILEPATH" '.green_deployment_list'
     UPDATES_DISABLED=$(read_scalar_from_yaml "$COLOR_SWAP_CONFIG_FILEPATH" '.updates_disabled')
@@ -214,9 +239,127 @@ function output_production_color_from_kubernetes_cluster() {
 }
 
 #######################################
+# Output the color whose deployments are fully scaled while the other color's deployments are at 0,
+# read live from the kubernetes cluster. Deployments with a full replica count of 0 are ignored.
+# Gobals:
+#   CLUSTER_KUBECONFIG
+#   BLUE_SERVICE_LIST
+#   GREEN_SERVICE_LIST
+#   DEPLOYMENT_TO_FULL_REPLICA_COUNT_MAP
+# Arguments:
+#   none
+# Output:
+#   'blue', 'green', or a description of the replica state when neither color is cleanly in production
+# Returns:
+#   0 when exactly one color is fully scaled and the other is at 0, 1 otherwise
+#######################################
+function output_production_color_from_deployment_replicas() {
+    local color
+    local deployment
+    local full_replica_count
+    local replicas
+    local blue_is_full="true"
+    local blue_is_zero="true"
+    local green_is_full="true"
+    local green_is_zero="true"
+    local replica_report=""
+    for color in blue green ; do
+        local deployment_list=("${BLUE_SERVICE_LIST[@]}")
+        if [ "$color" == "green" ] ; then
+            deployment_list=("${GREEN_SERVICE_LIST[@]}")
+        fi
+        for deployment in "${deployment_list[@]}" ; do
+            full_replica_count="${DEPLOYMENT_TO_FULL_REPLICA_COUNT_MAP[$deployment]}"
+            if [ "$full_replica_count" == "0" ] ; then
+                continue
+            fi
+            if ! replicas=$(kubectl --kubeconfig "$CLUSTER_KUBECONFIG" get deployment "$deployment" --output=jsonpath='{.spec.replicas}') || ! [[ "$replicas" =~ ^[0-9]+$ ]] ; then
+                echo "Warning : unable to read the replica count of deployment $deployment" >&2
+                replicas="unknown"
+            fi
+            replica_report="$replica_report $deployment=$replicas/$full_replica_count"
+            if [ "$replicas" != "$full_replica_count" ] ; then
+                if [ "$color" == "blue" ] ; then blue_is_full="false" ; else green_is_full="false" ; fi
+            fi
+            if [ "$replicas" != "0" ] ; then
+                if [ "$color" == "blue" ] ; then blue_is_zero="false" ; else green_is_zero="false" ; fi
+            fi
+        done
+    done
+    if [ "$blue_is_full" == "true" ] && [ "$green_is_zero" == "true" ] && [ "$blue_is_zero" != "true" ] ; then
+        echo "blue"
+        return 0
+    fi
+    if [ "$green_is_full" == "true" ] && [ "$blue_is_zero" == "true" ] && [ "$green_is_zero" != "true" ] ; then
+        echo "green"
+        return 0
+    fi
+    echo "no single color is fully scaled with the other at 0 (replicas/full:$replica_report)"
+    return 1
+}
+
+#######################################
+# Output the active color recorded in the cbioportal-db-status ConfigMap, which the color swap sets
+# Gobals:
+#   CLUSTER_KUBECONFIG
+#   DB_STATUS_CONFIGMAP_NAME
+#   DB_STATUS_CONFIGMAP_KEY
+# Arguments:
+#   none
+# Output:
+#   the value stored under DB_STATUS_CONFIGMAP_KEY (expected 'blue' or 'green'), or a description of the failure
+# Returns:
+#   0 when the value is 'blue' or 'green', 1 otherwise
+#######################################
+function output_production_color_from_db_status_configmap() {
+    local escaped_key="${DB_STATUS_CONFIGMAP_KEY//./\\.}"
+    local value
+    if ! value=$(kubectl --kubeconfig "$CLUSTER_KUBECONFIG" get configmap "$DB_STATUS_CONFIGMAP_NAME" --output=jsonpath="{.data.$escaped_key}") ; then
+        echo "unreadable (kubectl get configmap $DB_STATUS_CONFIGMAP_NAME failed)"
+        return 1
+    fi
+    if [ "$value" != "blue" ] && [ "$value" != "green" ] ; then
+        echo "'$value' (expected blue or green under $DB_STATUS_CONFIGMAP_KEY)"
+        return 1
+    fi
+    echo "$value"
+}
+
+#######################################
+# Output current in-production color when the config lists no hosts (the color swap does not change routing).
+# Two independent facts must agree : which color's Java deployments are fully scaled (with the other at 0),
+# and the color the swap recorded in the cbioportal-db-status ConfigMap.
+# Gobals:
+#   SERVICE_ACCOUNT
+#   DB_STATUS_CONFIGMAP_NAME
+#   DB_STATUS_CONFIGMAP_KEY
+# Arguments:
+#   none
+# Output:
+#   'blue' or 'green' when both facts agree
+# Side effects:
+#   process exit if the color cannot be determined or the two facts disagree
+#######################################
+function output_production_color_without_routing() {
+    /data/portal-cron/scripts/authenticate_service_account.sh "$SERVICE_ACCOUNT" >&2
+    local replica_color
+    local configmap_color
+    local replica_status=0
+    local configmap_status=0
+    replica_color=$(output_production_color_from_deployment_replicas) || replica_status=1
+    configmap_color=$(output_production_color_from_db_status_configmap) || configmap_status=1
+    if [ "$replica_status" -ne 0 ] || [ "$configmap_status" -ne 0 ] || [ "$replica_color" != "$configmap_color" ] ; then
+        echo "error : the portal cluster color could not be determined consistently" >&2
+        echo "              by deployment replicas : $replica_color" >&2
+        echo "              by $DB_STATUS_CONFIGMAP_NAME $DB_STATUS_CONFIGMAP_KEY : $configmap_color" >&2
+        exit 1
+    fi
+    echo "$replica_color"
+}
+#######################################
 # Compare production color from management database to color of kubernetes config and output report
 # Gobals:
-#   none
+#   ROUTING_ENABLED
 # Arguments:
 #   actual_production_color from kubernetes ("blue" or "green")
 #   management_database_color ("blue" or "green")
@@ -228,13 +371,19 @@ function output_production_color_from_kubernetes_cluster() {
 function compare_state_and_report() {
     local actual_production_color="$1"
     local management_database_color="$2"
+    local cluster_state="ingress"
+    local cluster_color_source="ingress rules"
+    if [ "$ROUTING_ENABLED" != "true" ] ; then
+        cluster_state="deployments"
+        cluster_color_source="deployment replicas and $DB_STATUS_CONFIGMAP_NAME"
+    fi
     if ! [ "$management_database_color" == "$actual_production_color" ] ; then
-        echo "Warning : management database state DOES NOT MATCH actual cluster ingress." >&2
+        echo "Warning : management database state DOES NOT MATCH actual cluster $cluster_state." >&2
         echo "              management database color is : $management_database_color" >&2
-        echo "              actual cluster color (by ingress rules) : $actual_production_color" >&2
+        echo "              actual cluster color (by $cluster_color_source) : $actual_production_color" >&2
         exit 1
     fi
-    echo "management database state matches actual cluster ingress. color is $actual_production_color"
+    echo "management database state matches actual cluster $cluster_state. color is $actual_production_color"
     return 0
 }
 
@@ -257,7 +406,11 @@ function main() {
     load_color_swap_config
     echo "starting verify-management-state.sh"
     exit_if_updates_are_disabled
-    actual_production_color=$(output_production_color_from_kubernetes_cluster)
+    if [ "$ROUTING_ENABLED" == "true" ] ; then
+        actual_production_color=$(output_production_color_from_kubernetes_cluster)
+    else
+        actual_production_color=$(output_production_color_without_routing)
+    fi
     management_database_color=$(output_production_color_from_management_database $MANAGE_DATABASE_TOOL_PROPERTIES_FILEPATH)
     compare_state_and_report "$actual_production_color" "$management_database_color"
     return 0

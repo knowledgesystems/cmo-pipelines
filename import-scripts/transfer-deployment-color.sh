@@ -12,6 +12,7 @@
 # - scale down the replicas on the production deployment almost fully, scale up the standy deployment. Allow time for pod readiness.
 # - clear the persistence caches for the current standby database
 # - switch the ingress rules to route website traffic to the incoming (standby until now) deployment
+#   (skipped when the config lists no hosts : routing for those portals is managed elsewhere)
 # - scale down the prior production deployment fully, scale up the new production deployment fully. Allow time for pod readiness.
 # - construct and check in to github repo the altered kubernetes configuration files
 
@@ -28,6 +29,7 @@ declare -A HOST_TO_SERVICE_MAP_GREEN=() # see prior comment
 declare -A HOST_TO_INGRESS_NAME_MAP=() # for each host connected to the database, the name of the ingress resource it uses
 declare -A HOST_TO_INGRESS_TYPE_MAP=() # the type of each ingress resource mapped (either 'ingress' or 'ingressroute')
 declare -A HOST_TO_INGRESS_YAML_FILEPATH_MAP=() # relative path from KS_K8S_DEPL_REPO_DIRPATH to a yaml file specifying the primary ingress resource related to the host
+ROUTING_ENABLED="true" # 'false' when the config lists no hosts : the swap then leaves all ingress resources unchanged
 #######################################
 # Other Global Variable List
 #######################################
@@ -80,6 +82,8 @@ declare -A HOST_TO_INGRESS_YAML_FILEPATH_MAP=() # relative path from KS_K8S_DEPL
 #   HOST_TO_INGRESS_TYPE_MAP the type of each ingress resource mapped (either 'ingress' or 'ingressroute')
 #   HOST_TO_INGRESS_YAML_FILEPATH_MAP relative path from KS_K8S_DEPL_REPO_DIRPATH to a yaml file specifying the
 #           primary ingress resource related to the host
+#   ROUTING_ENABLED 'false' when all five host maps are absent or empty (the swap then does not change routing),
+#           otherwise 'true'. The host maps must be either all empty or all filled in.
 #   CACHE_WARMING_POD_LIST_FILEPATH a temporary file location for dumping/reading all pods
 #   CACHE_WARMING_POD_SUBLIST_FILEPATH a temporary file location for dumping/reading deployment pods
 #   CACHE_WARMING_USERNAME username for basic authentication allowing queries to warm caches
@@ -114,11 +118,27 @@ function load_color_swap_config() {
     read_array_from_yaml GREEN_DEPLOYMENT_LIST "$config_path" '.green_deployment_list'
     read_map_from_yaml DEPLOYMENT_TO_FULL_REPLICA_COUNT_MAP "$config_path" '.deployment_to_full_replica_count_map'
     read_map_from_yaml DEPLOYMENT_TO_YAML_FILEPATH_MAP "$config_path" '.deployment_to_yaml_filepath_map'
-    read_map_from_yaml HOST_TO_SERVICE_MAP_BLUE "$config_path" '.host_to_service_map.blue'
-    read_map_from_yaml HOST_TO_SERVICE_MAP_GREEN "$config_path" '.host_to_service_map.green'
-    read_map_from_yaml HOST_TO_INGRESS_NAME_MAP "$config_path" '.host_to_ingress_name_map'
-    read_map_from_yaml HOST_TO_INGRESS_TYPE_MAP "$config_path" '.host_to_ingress_type_map'
-    read_map_from_yaml HOST_TO_INGRESS_YAML_FILEPATH_MAP "$config_path" '.host_to_ingress_yaml_filepath_map'
+    # optional : the host maps. When all are absent or empty, no hosts are routed by this swap.
+    read_optional_map_from_yaml HOST_TO_SERVICE_MAP_BLUE "$config_path" '.host_to_service_map.blue'
+    read_optional_map_from_yaml HOST_TO_SERVICE_MAP_GREEN "$config_path" '.host_to_service_map.green'
+    read_optional_map_from_yaml HOST_TO_INGRESS_NAME_MAP "$config_path" '.host_to_ingress_name_map'
+    read_optional_map_from_yaml HOST_TO_INGRESS_TYPE_MAP "$config_path" '.host_to_ingress_type_map'
+    read_optional_map_from_yaml HOST_TO_INGRESS_YAML_FILEPATH_MAP "$config_path" '.host_to_ingress_yaml_filepath_map'
+    local empty_host_map_count=0
+    local host_map_size
+    for host_map_size in "${#HOST_TO_SERVICE_MAP_BLUE[@]}" "${#HOST_TO_SERVICE_MAP_GREEN[@]}" "${#HOST_TO_INGRESS_NAME_MAP[@]}" "${#HOST_TO_INGRESS_TYPE_MAP[@]}" "${#HOST_TO_INGRESS_YAML_FILEPATH_MAP[@]}" ; do
+        if [ "$host_map_size" -eq 0 ] ; then
+            empty_host_map_count=$((empty_host_map_count+1))
+        fi
+    done
+    if [ "$empty_host_map_count" -eq 5 ] ; then
+        ROUTING_ENABLED="false"
+    elif [ "$empty_host_map_count" -eq 0 ] ; then
+        ROUTING_ENABLED="true"
+    else
+        echo "Error : host maps in $config_path must be either all present with entries or all absent/empty" >&2
+        exit 1
+    fi
     # optional : ArgoCD apps whose auto-sync/self-heal is toggled during the transfer.
     # default to an empty array when the key is absent (read_array_from_yaml hard-exits on a missing path).
     if [ "$("$YQ_BINARY" -r '.argocd_app_list | type' "$config_path")" == "!!seq" ] ; then
@@ -1062,7 +1082,11 @@ function main() {
     if [ "$WARM_CACHES" == "true" ]; then
         attempt_to_warm_caches_of_incoming_deployments $DESTINATION_COLOR
     fi
-    switchover_ingress_rules_to_destination_database_deployment $DESTINATION_COLOR
+    if [ "$ROUTING_ENABLED" == "true" ] ; then
+        switchover_ingress_rules_to_destination_database_deployment $DESTINATION_COLOR
+    else
+        echo "no hosts configured : leaving ingress routing unchanged"
+    fi
     /data/portal-cron/scripts/set_update_process_state.sh "$MANAGE_DATABASE_TOOL_PROPERTIES_FILEPATH" complete
     # The new color goes into the cbioportal-db-status ConfigMap. Services in the
     # cluster that follow the switch watch it with Reloader, instead of adding
