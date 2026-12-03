@@ -127,6 +127,8 @@ VALIDATE_SCRIPT_PATH = "/scripts/importer/validateStudies.py"
 IMPORT_SCRIPT_PATH   = "/scripts/importer/metaImport.py"
 SCRIPTS_DIR = "/data/portal-cron/scripts"
 IMPORTER = "public"
+# Public validation reads genes, cancer types and panels from the live portal.
+PUBLIC_PORTAL_URL = "https://www.cbioportal.org"
 GET_DB_IN_PROD_SCRIPT       = f"{SCRIPTS_DIR}/get_database_currently_in_production.sh"
 
 # pipelines-credentials has a config set for each of containerized, public, and triage.
@@ -493,8 +495,12 @@ def import_containerized_dag():
 
             log_dir = f"/tmp/validate_logs/{parse_study_source(study_id)[1]}"
             os.makedirs(log_dir, exist_ok=True)
+            # Other targets have no reachable portal to check references against.
+            # TODO: map each target to its validation portal in code, not as an Airflow param.
+            # TODO: until then, triage and containerized skip reference checks (-n).
+            portal_args = ["-u", PUBLIC_PORTAL_URL] if strict else ["-n"]
             result = _run_and_stream(
-                [sys.executable, VALIDATE_SCRIPT_PATH, "-l", local_dir, "-n", "-html", log_dir],
+                [sys.executable, VALIDATE_SCRIPT_PATH, "-l", local_dir, *portal_args, "-html", log_dir],
             )
             for log_file in pathlib.Path(log_dir).glob("log-validate-studies-*.txt"):
                 logging.info("=== Validation log: %s ===\n%s", log_file.name, log_file.read_text())

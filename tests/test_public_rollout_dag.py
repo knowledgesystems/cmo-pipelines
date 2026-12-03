@@ -54,6 +54,7 @@ class TaskTests(unittest.TestCase):
                         sys=SimpleNamespace(executable='python'),
                         VALIDATE_SCRIPT_PATH='/importer/validateStudies.py',
                         IMPORT_SCRIPT_PATH='/importer/metaImport.py',
+                        PUBLIC_PORTAL_URL='https://www.cbioportal.org',
                         parse_study_source=parse_study_source, DEFAULT_BUCKET=DEFAULT_BUCKET,
                         _skip_if_requested=Mock(), _activate_standby_properties=Mock(),
                         _study_data_path=Mock(return_value='/tmp/study'),
@@ -132,9 +133,17 @@ class TaskTests(unittest.TestCase):
         command = self.env['_run_and_stream'].call_args.args[0]
         self.assertEqual(command[1], '/importer/validateStudies.py')
         self.assertNotIn('-p', command)
+        self.assertNotIn('-n', command)
+        self.assertEqual(command[command.index('-u') + 1], 'https://www.cbioportal.org')
         self.env['_run_and_stream'].return_value.returncode = 1
         with self.assertRaisesRegex(RuntimeError, 'failed validation'):
             self.env['pull_and_validate_study']('study', {'target': 'public'})
+
+    def test_non_public_validation_skips_portal_checks(self):
+        self.env['pull_and_validate_study']('study', {'target': 'triage'})
+        command = self.env['_run_and_stream'].call_args.args[0]
+        self.assertIn('-n', command)
+        self.assertNotIn('-u', command)
 
 
 if __name__ == '__main__':
