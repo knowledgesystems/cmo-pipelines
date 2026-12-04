@@ -116,7 +116,7 @@ _POD_OVERRIDE_VALIDATE = _make_cbioportal_pod_override(memory_request="2Gi", mem
 _POD_OVERRIDE_IMPORT   = _make_cbioportal_pod_override(java_opts="-Xmx22g", memory_request="24Gi", memory_limit="26Gi", jdbc_diagnostics=True)
 
 
-def executor_config(role):
+def executor_config(role, do_not_disrupt=False):
     """Carry the two pod specs to the scheduler, which selects one by run target."""
     import json
     from airflow.providers.cncf.kubernetes.pod_generator import PodGenerator
@@ -130,7 +130,11 @@ def executor_config(role):
     public, preview = profiles[role]
     specs = {name: PodGenerator.serialize_pod(config["pod_override"])
              for name, config in (("public", public), ("public_v7", preview))}
+    annotations = {"cbioportal.org/import-worker-profiles": json.dumps(specs)}
+    # The scheduler hook copies profile spec only, so this has to be set here.
+    if do_not_disrupt:
+        annotations["karpenter.sh/do-not-disrupt"] = "true"
     return {"pod_override": k8s.V1Pod(
-        metadata=k8s.V1ObjectMeta(annotations={"cbioportal.org/import-worker-profiles": json.dumps(specs)}),
+        metadata=k8s.V1ObjectMeta(annotations=annotations),
         spec=k8s.V1PodSpec(containers=[k8s.V1Container(name="base")]),
     )}
