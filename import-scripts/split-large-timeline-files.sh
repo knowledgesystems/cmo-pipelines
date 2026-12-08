@@ -6,23 +6,28 @@
 # Usage: split-large-timeline-files.sh split|restore ROOT_DIR ORIGINALS_DIR
 #   split    moves each data_timeline_*.txt over MAX_TIMELINE_BYTES under ROOT_DIR into ORIGINALS_DIR
 #            and writes ROOT_DIR/.../data_timeline_X.partNN.txt, each with the header line
-#   restore  deletes the parts and moves the originals back
+#   restore  moves the parts to ORIGINALS_DIR-parts (kept until the next restore, for debugging
+#            import errors) and moves the originals back
 
 MAX_TIMELINE_BYTES=$((256 * 1024 * 1024))
 
 action=$1
 root=${2%/}
 originals=${3%/}
+parts=$originals-parts
 
 function restore() {
-    [ -d "$originals" ] || return 0
-    local rel
-    while read -r rel ; do
+    local rels rel
+    [ -d "$originals" ] && mapfile -t rels < <(cd "$originals" && find . -type f -name 'data_timeline_*.txt')
+    [ ${#rels[@]} -gt 0 ] || return 0
+    rm -rf "$parts"
+    for rel in "${rels[@]}" ; do
         rel=${rel#./}
-        rm -f "$root/${rel%.txt}".part[0-9]*.txt &&
+        mkdir -p "$parts/$(dirname "$rel")" &&
+        find "$root/$(dirname "$rel")" -maxdepth 1 -name "$(basename "${rel%.txt}").part[0-9]*.txt" -exec mv -t "$parts/$(dirname "$rel")/" {} + &&
         mv "$originals/$rel" "$root/$rel" || return 1
         echo "restored $root/$rel"
-    done < <(cd "$originals" && find . -type f -name 'data_timeline_*.txt')
+    done
 }
 
 function split_large() {
@@ -41,6 +46,9 @@ function split_large() {
     done
 }
 
+if [ -z "$root" ] || [ -z "$originals" ] ; then
+    action=usage
+fi
 case "$action" in
     split) split_large ;;
     restore) restore ;;
