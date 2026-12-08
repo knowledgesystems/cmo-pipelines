@@ -133,7 +133,11 @@ scale_clickhouse_up
 SPLIT_TIMELINES_SCRIPT_FILEPATH="${PORTAL_SCRIPTS_DIRECTORY}/split-large-timeline-files.sh"
 if ! "$SPLIT_TIMELINES_SCRIPT_FILEPATH" split "$PORTAL_DATA_HOME" "$tmp/timeline-backup" ; then
     echo "Warning: could not split large timeline files, importing them unsplit" >&2
-    "$SPLIT_TIMELINES_SCRIPT_FILEPATH" restore "$PORTAL_DATA_HOME" "$tmp/timeline-backup"
+    if ! "$SPLIT_TIMELINES_SCRIPT_FILEPATH" restore "$PORTAL_DATA_HOME" "$tmp/timeline-backup" ; then
+        echo "Error: could not restore split timeline files from $tmp/timeline-backup" >&2
+        scale_clickhouse_down
+        exit 1
+    fi
 fi
 
 echo "Importing $PORTAL_DATABASE study data into $destination_database_color clickhouse database"

@@ -7,7 +7,10 @@
 #   split    moves each data_timeline_*.txt over MAX_TIMELINE_BYTES under STUDIES_DIR into TIMELINE_BACKUP_DIR
 #            and writes STUDIES_DIR/.../data_timeline_X.partNN.txt, each with the header line
 #   restore  moves the parts to timeline-split-parts next to TIMELINE_BACKUP_DIR (kept until the next
-#            restore, for debugging import errors) and moves the originals back
+#            restore, for debugging import errors) and moves the originals back, dropping any backup
+#            whose original is already back in place
+
+set -o pipefail
 
 MAX_TIMELINE_BYTES=$((256 * 1024 * 1024))
 
@@ -26,7 +29,13 @@ function restore_originals() {
         original_relative_dir=$(dirname "$original_relative_path")
         mkdir -p "$timeline_split_parts_dir/$original_relative_dir" &&
         find "$studies_dir/$original_relative_dir" -maxdepth 1 -name "$(basename "${original_relative_path%.txt}").part[0-9]*.txt" \
-            -exec mv -t "$timeline_split_parts_dir/$original_relative_dir/" {} + &&
+            -exec mv -t "$timeline_split_parts_dir/$original_relative_dir/" {} + || return 1
+        # An original already back in place (e.g. reset from git after a killed run) is newer than its backup
+        if [ -e "$studies_dir/$original_relative_path" ] ; then
+            rm "$timeline_backup_dir/$original_relative_path" || return 1
+            echo "dropped stale backup of $studies_dir/$original_relative_path"
+            continue
+        fi
         mv "$timeline_backup_dir/$original_relative_path" "$studies_dir/$original_relative_path" || return 1
         echo "restored $studies_dir/$original_relative_path"
     done
@@ -36,9 +45,9 @@ function split_large_timelines() {
     # A run that died before restoring would leave files in TIMELINE_BACKUP_DIR; put them back first
     restore_originals || return 1
     local large_timeline_paths timeline_path timeline_relative_path original_path
-    mapfile -t large_timeline_paths < <(find "$studies_dir" -name .git -prune -o -type f -name 'data_timeline_*.txt' -size +${MAX_TIMELINE_BYTES}c -print)
+    mapfile -t large_timeline_paths < <(find "$studies_dir" -name .git -prune -o -type f -name 'data_timeline_*.txt' ! -name '*.part[0-9]*.txt' -size +${MAX_TIMELINE_BYTES}c -print)
     for timeline_path in "${large_timeline_paths[@]}" ; do
-        timeline_relative_path=${timeline_path#$studies_dir/}
+        timeline_relative_path=${timeline_path#"$studies_dir"/}
         original_path=$timeline_backup_dir/$timeline_relative_path
         mkdir -p "$(dirname "$original_path")" &&
         mv "$timeline_path" "$original_path" || return 1
