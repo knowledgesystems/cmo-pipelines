@@ -83,10 +83,10 @@ fi
 
 # Timeline files over the importer's 2 GB buffer limit are imported in parts; restored before the S3 upload
 SPLIT_TIMELINES_SCRIPT_FILEPATH="$PORTAL_HOME/scripts/split-large-timeline-files.sh"
-UNSPLIT_TIMELINES_DIRPATH="$MSK_DMP_TMPDIR/unsplit-timelines"
-if ! $SPLIT_TIMELINES_SCRIPT_FILEPATH split "$DMP_DATA_HOME" "$UNSPLIT_TIMELINES_DIRPATH" ; then
+TIMELINE_BACKUP_DIRPATH="$MSK_DMP_TMPDIR/timeline-backup"
+if ! $SPLIT_TIMELINES_SCRIPT_FILEPATH split "$DMP_DATA_HOME" "$TIMELINE_BACKUP_DIRPATH" ; then
     echo "Warning: could not split large timeline files, importing them unsplit" >&2
-    $SPLIT_TIMELINES_SCRIPT_FILEPATH restore "$DMP_DATA_HOME" "$UNSPLIT_TIMELINES_DIRPATH"
+    $SPLIT_TIMELINES_SCRIPT_FILEPATH restore "$DMP_DATA_HOME" "$TIMELINE_BACKUP_DIRPATH"
 fi
 
 # ROB : 2026_07_08 disabling DD_AGENT after import failure related to DD Segmentation Violation Error (memory corruption)
@@ -401,8 +401,8 @@ echo "Fetching and importing of clinical datasets complete!"
 echo $(date)
 
 # Put the original timeline files back so S3 never receives the parts
-if ! $SPLIT_TIMELINES_SCRIPT_FILEPATH restore "$DMP_DATA_HOME" "$UNSPLIT_TIMELINES_DIRPATH" ; then
-    sendImportFailureMessageMskPipelineLogsSlack "could not restore split timeline files from $UNSPLIT_TIMELINES_DIRPATH"
+if ! $SPLIT_TIMELINES_SCRIPT_FILEPATH restore "$DMP_DATA_HOME" "$TIMELINE_BACKUP_DIRPATH" ; then
+    sendImportFailureMessageMskPipelineLogsSlack "could not restore split timeline files from $TIMELINE_BACKUP_DIRPATH"
 fi
 
 echo "Cleaning up any untracked files in $PORTAL_DATA_HOME/dmp..."
