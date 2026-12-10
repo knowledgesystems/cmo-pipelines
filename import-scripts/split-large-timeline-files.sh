@@ -20,13 +20,14 @@ timeline_backup_dir=${3%/}
 timeline_split_parts_dir=$(dirname "$timeline_backup_dir")/timeline-split-parts
 
 function restore_originals() {
-    local original_relative_paths original_relative_path original_relative_dir
+    local original_relative_paths
     [ -d "$timeline_backup_dir" ] && mapfile -t original_relative_paths < <(cd "$timeline_backup_dir" && find . -type f -name 'data_timeline_*.txt')
     [ ${#original_relative_paths[@]} -gt 0 ] || return 0
     rm -rf "$timeline_split_parts_dir"
+    local original_relative_path
     for original_relative_path in "${original_relative_paths[@]}" ; do
         original_relative_path=${original_relative_path#./}
-        original_relative_dir=$(dirname "$original_relative_path")
+        local original_relative_dir=$(dirname "$original_relative_path")
         mkdir -p "$timeline_split_parts_dir/$original_relative_dir" &&
         find "$studies_dir/$original_relative_dir" -maxdepth 1 -name "$(basename "${original_relative_path%.txt}").part[0-9]*.txt" \
             -exec mv -t "$timeline_split_parts_dir/$original_relative_dir/" {} + || return 1
@@ -44,11 +45,11 @@ function restore_originals() {
 function split_large_timelines() {
     # A run that died before restoring would leave files in TIMELINE_BACKUP_DIR; put them back first
     restore_originals || return 1
-    local large_timeline_paths timeline_path timeline_relative_path original_path
+    local large_timeline_paths timeline_path
     mapfile -t large_timeline_paths < <(find "$studies_dir" -name .git -prune -o -type f -name 'data_timeline_*.txt' ! -name '*.part[0-9]*.txt' -size +${MAX_TIMELINE_BYTES}c -print)
     for timeline_path in "${large_timeline_paths[@]}" ; do
-        timeline_relative_path=${timeline_path#"$studies_dir"/}
-        original_path=$timeline_backup_dir/$timeline_relative_path
+        local timeline_relative_path=${timeline_path#"$studies_dir"/}
+        local original_path=$timeline_backup_dir/$timeline_relative_path
         mkdir -p "$(dirname "$original_path")" &&
         mv "$timeline_path" "$original_path" || return 1
         tail -n +2 "$original_path" | HEADER=$(head -n 1 "$original_path") \
