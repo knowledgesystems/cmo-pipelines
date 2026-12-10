@@ -87,6 +87,8 @@ JAVA_DD_AGENT_ARGS=''
 MSK_IMPORTER_JAR_FILENAME="/data/portal-cron/lib/msk-importer-$destination_database_color.jar"
 MSK_JAVA_IMPORTER_ARGS="$JAVA_PROXY_ARGS $java_debug_args $JAVA_SSL_ARGS $JAVA_DD_AGENT_ARGS -Dspring.profiles.active=dbcp -Djava.io.tmpdir=$MSK_DMP_TMPDIR -Dlog4j.appender.a.File=/data/portal-cron/logs/msk-dmp-importer.log -ea -cp $MSK_IMPORTER_JAR_FILENAME org.mskcc.cbio.importer.Admin"
 VALIDATE_BLUE_GREEN_STUDY_SCRIPT_FILEPATH="$PORTAL_HOME/scripts/validate_blue_green_study.py"
+SPLIT_TIMELINES_SCRIPT_FILEPATH="$PORTAL_HOME/scripts/split-large-timeline-files.sh"
+TIMELINE_SPLIT_DIRPATH="$MSK_DMP_TMPDIR/timeline-split"
 
 # Runs --update-study-data for a portal, then validates the named study against
 # the baseline (production) DB. Returns nonzero if either step fails.
@@ -94,8 +96,18 @@ function import_and_validate() {
     local study_id="$1"
     local portal_name="$2"
     local notification_file="$3"
+    local study_dir="$4"
+    local timeline_backup_dir="$TIMELINE_SPLIT_DIRPATH/$(basename "$study_dir")/timeline-backup"
+    local import_status
+    # The importer can't load timeline files over 2 GB, so split them for this import only
+    if ! $SPLIT_TIMELINES_SCRIPT_FILEPATH split "$study_dir" "$timeline_backup_dir" ; then
+        echo "Warning: could not split large timeline files in $study_dir, importing them unsplit" >&2
+        $SPLIT_TIMELINES_SCRIPT_FILEPATH restore "$study_dir" "$timeline_backup_dir" || return 1
+    fi
     $JAVA_BINARY -Xmx64g $MSK_JAVA_IMPORTER_ARGS --update-study-data --portal "$portal_name" --notification-file "$notification_file" --oncotree-version ${ONCOTREE_VERSION_TO_USE} --transcript-overrides-source mskcc --disable-redcap-export
-    if [ $? -ne 0 ] ; then
+    import_status=$?
+    $SPLIT_TIMELINES_SCRIPT_FILEPATH restore "$study_dir" "$timeline_backup_dir"
+    if [ $import_status -ne 0 ] ; then
         return 1
     fi
     $PYTHON3_BINARY $VALIDATE_BLUE_GREEN_STUDY_SCRIPT_FILEPATH --properties-file "$MANAGE_DATABASE_TOOL_PROPERTIES_FILEPATH" --study-id "$study_id" --dest-color "$destination_database_color"
@@ -148,7 +160,7 @@ scale_clickhouse_up
 # IMPORT: MSKSOLIDHEME
 if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_SOLID_HEME_IMPORT_TRIGGER ] ; then
     printTimeStampedDataProcessingStepMessage "import of MSKSOLIDHEME (will be renamed MSKIMPACT) study"
-    if import_and_validate "mskimpact" "msk-solid-heme-portal" "$msk_solid_heme_notification_file" ; then
+    if import_and_validate "mskimpact" "msk-solid-heme-portal" "$msk_solid_heme_notification_file" "$MSK_SOLID_HEME_DATA_HOME" ; then
         IMPORT_FAIL_MSKSOLIDHEME=0
         consumeSamplesAfterSolidHemeImport
     else
@@ -171,7 +183,7 @@ fi
 # IMPORT: MSKARCHER
 if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_ARCHER_IMPORT_TRIGGER ] ; then
     printTimeStampedDataProcessingStepMessage "import for mskarcher"
-    if import_and_validate "mskarcher" "mskarcher-portal" "$mskarcher_notification_file" ; then
+    if import_and_validate "mskarcher" "mskarcher-portal" "$mskarcher_notification_file" "$MSK_ARCHER_DATA_HOME" ; then
         IMPORT_FAIL_ARCHER=0
         consumeSamplesAfterArcherImport
     else
@@ -199,7 +211,7 @@ if ! [[ $SKIP_AFFILIATE_STUDIES_IMPORT == '1' ]] ; then
     # IMPORT: KINGSCOUNTY
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_KINGS_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for msk_kingscounty"
-        if import_and_validate "msk_kingscounty" "msk-kingscounty-portal" "$kingscounty_notification_file" ; then
+        if import_and_validate "msk_kingscounty" "msk-kingscounty-portal" "$kingscounty_notification_file" "$MSK_KINGS_DATA_HOME" ; then
             IMPORT_FAIL_KINGS=0
         else
             IMPORT_FAIL_KINGS=1
@@ -221,7 +233,7 @@ if ! [[ $SKIP_AFFILIATE_STUDIES_IMPORT == '1' ]] ; then
     # IMPORT: LEHIGHVALLEY
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_LEHIGH_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for msk_lehighvalley"
-        if import_and_validate "msk_lehighvalley" "msk-lehighvalley-portal" "$lehighvalley_notification_file" ; then
+        if import_and_validate "msk_lehighvalley" "msk-lehighvalley-portal" "$lehighvalley_notification_file" "$MSK_LEHIGH_DATA_HOME" ; then
             IMPORT_FAIL_LEHIGH=0
         else
             IMPORT_FAIL_LEHIGH=1
@@ -243,7 +255,7 @@ if ! [[ $SKIP_AFFILIATE_STUDIES_IMPORT == '1' ]] ; then
     # IMPORT: QUEENSCANCERCENTER
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_QUEENS_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for msk_queenscancercenter"
-        if import_and_validate "msk_queenscancercenter" "msk-queenscancercenter-portal" "$queenscancercenter_notification_file" ; then
+        if import_and_validate "msk_queenscancercenter" "msk-queenscancercenter-portal" "$queenscancercenter_notification_file" "$MSK_QUEENS_DATA_HOME" ; then
             IMPORT_FAIL_QUEENS=0
         else
             IMPORT_FAIL_QUEENS=1
@@ -265,7 +277,7 @@ if ! [[ $SKIP_AFFILIATE_STUDIES_IMPORT == '1' ]] ; then
     # IMPORT: MIAMICANCERINSTITUTE
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_MCI_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for msk_miamicancerinstitute"
-        if import_and_validate "msk_miamicancerinstitute" "msk-mci-portal" "$miamicancerinstitute_notification_file" ; then
+        if import_and_validate "msk_miamicancerinstitute" "msk-mci-portal" "$miamicancerinstitute_notification_file" "$MSK_MCI_DATA_HOME" ; then
             IMPORT_FAIL_MCI=0
         else
             IMPORT_FAIL_MCI=1
@@ -287,7 +299,7 @@ if ! [[ $SKIP_AFFILIATE_STUDIES_IMPORT == '1' ]] ; then
     # IMPORT: HARTFORDHEALTHCARE
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_HARTFORD_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for msk_hartfordhealthcare"
-        if import_and_validate "msk_hartfordhealthcare" "msk-hartford-portal" "$hartfordhealthcare_notification_file" ; then
+        if import_and_validate "msk_hartfordhealthcare" "msk-hartford-portal" "$hartfordhealthcare_notification_file" "$MSK_HARTFORD_DATA_HOME" ; then
             IMPORT_FAIL_HARTFORD=0
         else
             IMPORT_FAIL_HARTFORD=1
@@ -309,7 +321,7 @@ if ! [[ $SKIP_AFFILIATE_STUDIES_IMPORT == '1' ]] ; then
     # IMPORT: RALPHLAUREN
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_RALPHLAUREN_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for msk_ralphlauren"
-        if import_and_validate "msk_ralphlauren" "msk-ralphlauren-portal" "$ralphlauren_notification_file" ; then
+        if import_and_validate "msk_ralphlauren" "msk-ralphlauren-portal" "$ralphlauren_notification_file" "$MSK_RALPHLAUREN_DATA_HOME" ; then
             IMPORT_FAIL_RALPHLAUREN=0
         else
             IMPORT_FAIL_RALPHLAUREN=1
@@ -331,7 +343,7 @@ if ! [[ $SKIP_AFFILIATE_STUDIES_IMPORT == '1' ]] ; then
     # IMPORT: RIKENGENESISJAPAN
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_RIKENGENESISJAPAN_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for msk_rikengenesisjapan"
-        if import_and_validate "msk_rikengenesisjapan" "msk-tailormedjapan-portal" "$rikengenesisjapan_notification_file" ; then
+        if import_and_validate "msk_rikengenesisjapan" "msk-tailormedjapan-portal" "$rikengenesisjapan_notification_file" "$MSK_RIKENGENESISJAPAN_DATA_HOME" ; then
             IMPORT_FAIL_RIKENGENESISJAPAN=0
         else
             IMPORT_FAIL_RIKENGENESISJAPAN=1
@@ -359,7 +371,7 @@ if ! [[ $SKIP_SCLC_MSKIMPACT_IMPORT == '1' ]] ; then
     # IMPORT: SCLCMSKIMPACT
     if [ $DB_VERSION_FAIL -eq 0 ] && [ -f $MSK_SCLC_IMPORT_TRIGGER ] ; then
         printTimeStampedDataProcessingStepMessage "import for sclc_mskimpact_2017 study"
-        if import_and_validate "sclc_mskimpact_2017" "msk-sclc-portal" "$sclc_mskimpact_notification_file" ; then
+        if import_and_validate "sclc_mskimpact_2017" "msk-sclc-portal" "$sclc_mskimpact_notification_file" "$MSK_SCLC_DATA_HOME" ; then
             IMPORT_FAIL_SCLC_MSKIMPACT=0
         else
             IMPORT_FAIL_SCLC_MSKIMPACT=1
@@ -391,6 +403,15 @@ fi
 
 echo "Fetching and importing of clinical datasets complete!"
 echo $(date)
+
+# Retry any restore that failed after an import, so S3 never receives the parts
+for timeline_backup_dir in "$TIMELINE_SPLIT_DIRPATH"/*/timeline-backup ; do
+    [ -d "$timeline_backup_dir" ] || continue
+    if ! $SPLIT_TIMELINES_SCRIPT_FILEPATH restore "$DMP_DATA_HOME/$(basename "$(dirname "$timeline_backup_dir")")" "$timeline_backup_dir" ; then
+        sendImportFailureMessageMskPipelineLogsSlack "could not restore split timeline files from $timeline_backup_dir; skipping S3 upload"
+        exit 1
+    fi
+done
 
 echo "Cleaning up any untracked files in $PORTAL_DATA_HOME/dmp..."
 deleteS3IgnoredFiles "$PORTAL_DATA_HOME/dmp"
