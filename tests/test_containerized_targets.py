@@ -44,7 +44,19 @@ class ContainerizedTargetsTest(unittest.TestCase):
                     pod = deepcopy(task.executor_config["pod_override"])
                     self.assertFalse(pod.spec.volumes)
                     specs = json.loads(pod.metadata.annotations["cbioportal.org/import-worker-profiles"])
-                    profile = specs["public_v7" if target == "public_v7" else "public"]
+                    profile = specs["public" if target == "containerized" else target]
+                    if task.task_id in {"pull_and_validate_study", "import_into_standby_database",
+                                        "create_derived_tables_in_standby_database"}:
+                        from dags import containerized_workers, public_v7_workers
+                        expected_image = {
+                            "public": containerized_workers.PUBLIC_CORE,
+                            "containerized": containerized_workers.PUBLIC_CORE,
+                            "triage": containerized_workers.K8S_IMAGE_VALIDATE,
+                            "public_v7": public_v7_workers.CORE,
+                        }[target]
+                        self.assertNotEqual(containerized_workers.PUBLIC_CORE,
+                                            containerized_workers.K8S_IMAGE_VALIDATE)
+                        self.assertEqual(profile["spec"]["containers"][0]["image"], expected_image)
                     # The deployed hook assigns .spec and drops profile metadata.
                     scheduled = deepcopy(pod)
                     scheduled.spec = PodGenerator.reconcile_pods(

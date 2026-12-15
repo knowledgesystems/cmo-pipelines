@@ -6,6 +6,8 @@ from dags.study_sources import S3_SOURCES
 K8S_IMAGE            = "ghcr.io/cbioportal/containerized-importer-cmo@sha256:fcc3506549bf5607283dc991ef064ad1091157be94ad3b9aac78931f3de76158"
 # Core image combining PRs #183 and #203 with Airflow-compatible dependencies and the derived OPTIMIZE retry from core PR #229.
 K8S_IMAGE_VALIDATE   = "ghcr.io/cbioportal/containerized-importer-core@sha256:c7677619303911d726fa900c5210ba01819d5f9d0c73c6691f22ad4b61fa145d"
+# Core f56c39b includes the Dec 15 validator, derived-table retries and replica-polled deletes.
+PUBLIC_CORE = "ghcr.io/cbioportal/containerized-importer-core@sha256:e0e9629522fd5c5d294ceac9f7a81ec78f97a2447251e60ff6e92cba0542e72a"
 CREDS_DIR = "/data/portal-cron/pipelines-credentials"
 CREDS_SECRET_NAME = "pipelines-credentials"
 CREDS_VOLUME_NAME = "pipelines-credentials"
@@ -117,7 +119,7 @@ _POD_OVERRIDE_IMPORT   = _make_cbioportal_pod_override(java_opts="-Xmx22g", memo
 
 
 def executor_config(role, do_not_disrupt=False):
-    """Carry the two pod specs to the scheduler, which selects one by run target."""
+    """Supply the scheduler with a separate worker spec for each portal."""
     import json
     from airflow.providers.cncf.kubernetes.pod_generator import PodGenerator
 
@@ -129,7 +131,9 @@ def executor_config(role, do_not_disrupt=False):
     }
     public, preview = profiles[role]
     specs = {name: PodGenerator.serialize_pod(config["pod_override"])
-             for name, config in (("public", public), ("public_v7", preview))}
+             for name, config in (("public", public), ("triage", public), ("public_v7", preview))}
+    if role in ("validate", "import"):
+        specs["public"]["spec"]["containers"][0]["image"] = PUBLIC_CORE
     annotations = {"cbioportal.org/import-worker-profiles": json.dumps(specs)}
     # The scheduler hook copies profile spec only, so this has to be set here.
     if do_not_disrupt:
