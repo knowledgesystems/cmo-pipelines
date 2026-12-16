@@ -6,8 +6,8 @@ from dags.study_sources import S3_SOURCES
 K8S_IMAGE            = "ghcr.io/cbioportal/containerized-importer-cmo@sha256:fcc3506549bf5607283dc991ef064ad1091157be94ad3b9aac78931f3de76158"
 # Core image combining PRs #183 and #203 with Airflow-compatible dependencies and the derived OPTIMIZE retry from core PR #229.
 K8S_IMAGE_VALIDATE   = "ghcr.io/cbioportal/containerized-importer-core@sha256:c7677619303911d726fa900c5210ba01819d5f9d0c73c6691f22ad4b61fa145d"
-# Core 2159095 adds GISTIC batching to the Dec 15 validator, derived retries and replica-polled deletes.
-PUBLIC_CORE = "ghcr.io/cbioportal/containerized-importer-core@sha256:90aa153789f70afd33232efee6eb2c5aaee236058ae15b16da677b7bb1090942"
+# Core 0be0c8f includes the Dec 15 validator, GISTIC batching, replica-polled deletes and ClickHouse 26.8 retries.
+PUBLIC_CORE = "ghcr.io/cbioportal/containerized-importer-core@sha256:46f7b23a8e08a7c8c23187c2cbaa477a57115fb4c385c448271c43c6f0bac59f"
 CREDS_DIR = "/data/portal-cron/pipelines-credentials"
 CREDS_SECRET_NAME = "pipelines-credentials"
 CREDS_VOLUME_NAME = "pipelines-credentials"
