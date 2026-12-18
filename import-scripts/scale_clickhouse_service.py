@@ -55,8 +55,16 @@ def replica_memory(config, args, timeout):
         print(f"Replica query returned HTTP {response.status_code}")
         return []
 
-    # The saved clusterAllReplicas query returns one memory setting per host.
-    return response.json()['data']
+    # ClickHouse can send an exception after streaming partial results.
+    try:
+        result = response.json()
+    except ValueError:
+        print("Replica query returned invalid JSON")
+        return []
+    if 'exception' in result:
+        print("Replica query returned a ClickHouse exception")
+        return []
+    return result['data']
 
 def scaled_hosts(rows, target):
     hosts = {row['host'] for row in rows}
@@ -71,7 +79,7 @@ def scaled_hosts(rows, target):
             return set()
     return hosts
 
-def wait_for_scaling_to_complete(config, args, target):
+def wait_for_scaling_to_complete(config, args, target, check_cluster=None):
     if args.max_wait_seconds == 0:
         return
     deadline = time.monotonic() + args.max_wait_seconds
@@ -85,10 +93,17 @@ def wait_for_scaling_to_complete(config, args, target):
             break
         rows = replica_memory(config, args, timeout=min(30, remaining))
         hosts = scaled_hosts(rows, target)
+        if hosts and check_cluster is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not check_cluster(hosts, timeout=min(30, remaining)):
+                hosts = set()
         consecutive_polls = consecutive_polls + 1 if hosts == previous_hosts else 1
         previous_hosts = hosts
         if hosts:
-            print(f"Ready replicas {sorted(hosts)} (poll {consecutive_polls}/{required_polls})")
+            checks = "memory and cluster query" if check_cluster else "memory"
+            print(f"Ready replicas {sorted(hosts)} ({checks}, poll {consecutive_polls}/{required_polls})")
             if consecutive_polls >= required_polls and time.monotonic() <= deadline:
                 return rows
         time.sleep(max(0, min(10, deadline - time.monotonic())))
@@ -120,7 +135,7 @@ def find_service_parameters(config, args) -> {}:
         memory_gb = config['clickhouse_service_to_large_replica_memory_gb_map'][service]
     return {'memory_gb' : memory_gb, 'replica_count' : replica_count}
 
-def scale_service(config, args):
+def scale_service(config, args, check_cluster=None):
     url = clickhouse_cloud_service_url(config, args) + "/replicaScaling"
     api_key_id = config['conf_map']['api_key_id']
     api_key_secret = config['conf_map']['api_key_secret']
@@ -140,7 +155,7 @@ def scale_service(config, args):
         timeout=30,
     )
     response.raise_for_status()
-    return wait_for_scaling_to_complete(config, args, service_parameters)
+    return wait_for_scaling_to_complete(config, args, service_parameters, check_cluster)
 
 if __name__ == "__main__":
     parser = make_parser()

@@ -29,7 +29,10 @@ from airflow.decorators import dag, task
 from airflow.exceptions import AirflowException, AirflowSkipException
 from airflow.models.param import Param
 from airflow.utils.trigger_rule import TriggerRule
-from dags.containerized_workers import CREDS_DIR, K8S_IMAGE_VALIDATE, executor_config
+from dags.containerized_credentials import (
+    CREDS_DIR, load_properties as _load_properties, manage_props_path as _manage_props_path,
+)
+from dags.containerized_workers import K8S_IMAGE_VALIDATE, executor_config
 
 logger = logging.getLogger(__name__)
 
@@ -141,10 +144,6 @@ GET_DB_IN_PROD_SCRIPT       = f"{SCRIPTS_DIR}/get_database_currently_in_producti
 # {target}.color-swap.yaml. Triage uses
 # manage_triage_clickhouse_database_update_tools.properties and
 # triage-db-color-swap-config.yaml.
-def _manage_props_path(env: str) -> str:
-    if env == "triage":
-        return f"{CREDS_DIR}/manage_triage_clickhouse_database_update_tools.properties"
-    return f"{CREDS_DIR}/{env}.manage.properties"
 
 
 def _color_swap_path(env: str) -> str:
@@ -287,19 +286,6 @@ def _script(script_name: str, *args: object, source_automation_env: bool = False
     if source_automation_env:
         return f"source {SCRIPTS_DIR}/automation-environment.sh && {cmd}"
     return cmd
-
-
-def _load_properties(path: str) -> dict[str, str]:
-    """Parse a simple key=value properties file (comments and blank lines ignored)."""
-    props: dict[str, str] = {}
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            props[key.strip()] = value.strip()
-    return props
 
 
 _DEFAULT_ARGS = {

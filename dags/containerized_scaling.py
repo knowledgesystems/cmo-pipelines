@@ -1,14 +1,21 @@
 """Use the shared ClickHouse scaler from the same checkout as the DAG."""
 
+from functools import partial
 import hashlib
 import json
 import logging
 from pathlib import Path
 import runpy
 
+from dags.containerized_credentials import CREDS_DIR, load_properties, manage_props_path
+
 
 SCALER = Path(__file__).resolve().parents[1] / "import-scripts/scale_clickhouse_service.py"
-CONFIG = Path("/data/portal-cron/pipelines-credentials/scale_clickhouse_service_config.json")
+CONFIG = Path(CREDS_DIR) / "scale_clickhouse_service_config.json"
+CLUSTER_QUERY = (
+    "SELECT hostName() AS host FROM clusterAllReplicas('default', system.one) "
+    "SETTINGS skip_unavailable_shards=0 FORMAT JSONEachRow"
+)
 HEAVY_TASKS = {"import_into_standby_database", "create_derived_tables_in_standby_database"}
 
 
@@ -41,7 +48,45 @@ def _configuration(target, large):
 
 
 def prepare_scaling(target):
-    return _configuration(target, large=True)[3]
+    plan = _configuration(target, large=True)[3]
+    # Validate the mounted credentials before cloning. Keep them out of XCom.
+    _connection(target)
+    return plan
+
+
+def _connection(target):
+    props = load_properties(manage_props_path(target))
+    host = props.get("clickhouse_server_host_name")
+    user = props.get("clickhouse_server_username")
+    password = props.get("clickhouse_server_password")
+    if not (host and user and password):
+        raise ValueError(f"Missing ClickHouse connection properties for {target}")
+    return f"https://{host}:8443/", (user, password)
+
+
+def _check_cluster(target, hosts, timeout):
+    """A retiring host can still refuse distributed queries after memory stabilizes."""
+    import requests
+
+    url, auth = _connection(target)
+    try:
+        response = requests.post(
+            url, data=CLUSTER_QUERY, auth=auth, timeout=timeout,
+            params={"wait_end_of_query": 1}, allow_redirects=False,
+        )
+        if response.status_code != 200:
+            logging.warning("ClickHouse cluster query for %s returned HTTP %s", target, response.status_code)
+            return False
+        # A streamed HTTP 200 can contain both expected hosts followed by an
+        # exception. Require the entire response to match, including row count.
+        rows = [json.loads(line) for line in response.text.splitlines()]
+    except (requests.RequestException, ValueError) as error:
+        logging.warning("ClickHouse cluster query failed for %s (%s)", target, type(error).__name__)
+        return False
+    if len(rows) != len(hosts) or not all({"host": host} in rows for host in hosts):
+        logging.warning("ClickHouse cluster query for %s did not confirm exactly %s", target, sorted(hosts))
+        return False
+    return True
 
 
 def _log_replicas(scaler, config, args, phase, rows=None):
@@ -73,5 +118,7 @@ def scale(plan, large):
     if current != plan:
         raise RuntimeError("ClickHouse scaling configuration changed during the run; reconcile capacity manually")
     _log_replicas(scaler, config, args, "before")
-    ready = scaler["scale_service"](config, args)
+    # Resolve SQL credentials inside the poll so a missing file cannot stop
+    # cleanup from requesting the smaller size.
+    ready = scaler["scale_service"](config, args, check_cluster=partial(_check_cluster, plan["target"]))
     _log_replicas(scaler, config, args, "after", ready)
