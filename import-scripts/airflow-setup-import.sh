@@ -25,7 +25,7 @@ case "$PORTAL_DATABASE" in
   triage)
     TMP_DIR_NAME="import-cron-triage"
     IMPORTER_NAME="triage"
-    LOG_FILE_NAME="triage-importer.log"
+    LOG_FILE_NAME="triage-clickhouse-importer.log"
     PORTAL_NAME="triage-portal"
     ONCOTREE_VERSION="oncotree_candidate_release"
     ;;
