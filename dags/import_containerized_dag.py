@@ -20,6 +20,7 @@ from dags.public_rollout import standby_target
 from dags import public_v7_runtime as hgnc
 from dags.public_v7_workers import CMO as HGNC_CMO
 from dags.containerized_workflow import SKIPPABLE_TASK_IDS, wire_import
+from dags import containerized_scaling
 from dags.study_sources import (DEFAULT_BUCKET, S3_SOURCES,
                                bucket_mount, parse_study_source, resolve_studies, HGNC_BUCKET, target_buckets, verified_study_directory)
 
@@ -540,7 +541,7 @@ def import_containerized_dag():
         logging.info("Studies passing validation: %s", valid)
         return valid
 
-    @task(executor_config=executor_config("import", do_not_disrupt=True), trigger_rule=TriggerRule.NONE_FAILED)
+    @task(executor_config=executor_config("import", do_not_disrupt=True))
     def import_into_standby_database(valid_studies: list[str], params: dict | None = None, ti=None):
         _start_write_stage("import_into_standby_database", params, ti)
         if params["target"] == "public_v7":
@@ -605,6 +606,27 @@ def import_containerized_dag():
             ], env=env, log_path=reports / "availability.log" if reports else None)
             if result.returncode:
                 raise AirflowException(f"Failed to mark studies available on standby (exit {result.returncode})")
+
+    @task(executor_config=executor_config("infra"), trigger_rule=TriggerRule.NONE_FAILED)
+    def prepare_clickhouse_scaling(params=None):
+        if containerized_scaling.scaling_needed(params):
+            return containerized_scaling.prepare_scaling(params["target"])
+
+    @task(executor_config=executor_config("infra", do_not_disrupt=True), trigger_rule=TriggerRule.NONE_FAILED)
+    def scale_clickhouse_up(ti=None):
+        plan = ti.xcom_pull(task_ids="prepare_clickhouse_scaling")
+        if plan:
+            # Record intent before the API call: a timeout can follow an accepted
+            # request, so cleanup must also run when this task fails.
+            ti.xcom_push(key="scaling_requested", value=True)
+            containerized_scaling.scale(plan, large=True)
+
+    @task(executor_config=executor_config("infra"), retries=2)
+    def scale_clickhouse_down(ti=None):
+        plan = ti.xcom_pull(task_ids="prepare_clickhouse_scaling")
+        requested = ti.xcom_pull(task_ids="scale_clickhouse_up", key="scaling_requested")
+        if plan and requested:
+            containerized_scaling.scale(plan, large=False)
 
     @task(executor_config=executor_config("switch"), trigger_rule=TriggerRule.NONE_FAILED)
     def transfer_deployment_color(params=None, ti=None):
@@ -687,6 +709,9 @@ def import_containerized_dag():
     t_found_studies  = verify_studies_exist("{{ params.cancer_study_ids }}")
     t_pull_and_validate = pull_and_validate_study.partial().expand(study_id=t_found_studies)
     t_collect_valid  = collect_valid_studies(t_pull_and_validate)
+    t_prepare_scaling = prepare_clickhouse_scaling()
+    t_scale_up = scale_clickhouse_up()
+    t_scale_down = scale_clickhouse_down()
     t_import         = import_into_standby_database(t_collect_valid)
     t_create_derived_tables = create_derived_tables_in_standby_database(t_collect_valid)
     t_finalize       = finalize_import_state()
@@ -696,7 +721,8 @@ def import_containerized_dag():
     t_clone_live_database = clone_live_database_into_standby()
     t_transfer_deployment_color = transfer_deployment_color()
     t_found_studies >> t_verify_cluster_state >> t_pull_and_validate
-    wire_import(t_collect_valid, t_clone_live_database, t_import, t_create_derived_tables,
+    wire_import(t_collect_valid, t_clone_live_database, t_prepare_scaling, t_scale_up,
+                t_import, t_create_derived_tables, t_scale_down,
                 t_transfer_deployment_color, t_finalize)
 
     [
@@ -705,6 +731,7 @@ def import_containerized_dag():
         t_clone_live_database,
         t_pull_and_validate,
         t_collect_valid,
+        t_scale_down,
         t_import,
         t_create_derived_tables,
         t_transfer_deployment_color,

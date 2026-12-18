@@ -76,6 +76,7 @@ COPY --chown=airflow:0 \
     import-scripts/airflow-verify-management.sh \
     import-scripts/airflow-clone-db.sh \
     import-scripts/airflow-import-direct-to-clickhouse.sh \
+    import-scripts/scale_clickhouse_service.py \
     import-scripts/airflow-transfer-deployment.sh \
     import-scripts/verify-management-state.sh \
     import-scripts/transfer-deployment-color.sh \
