@@ -71,7 +71,8 @@ RUN set -eux; \
     chmod +x /data/portal-cron/scripts/*.sh; \
     rm -rf /tmp/cbioportal-core
 
-# only the scripts the DAG executes + their sourced dependencies; copied last for caching
+# WARNING: This image also packages the legacy airflow-import-direct-to-clickhouse.sh.
+# import_containerized_dag runs metaImport.py directly and loads the scaler from its DAG checkout.
 COPY --chown=airflow:0 \
     import-scripts/airflow-verify-management.sh \
     import-scripts/airflow-clone-db.sh \

@@ -19,6 +19,7 @@ class ContainerizedTargetsTest(unittest.TestCase):
         if bag.import_errors:
             raise RuntimeError(bag.import_errors)
         cls.dag = bag.dags["import_containerized_dag"]
+        cls.dag.validate()
         SerializedDAG.to_dict(cls.dag)
 
     def test_trigger_parameters(self):
@@ -27,12 +28,15 @@ class ContainerizedTargetsTest(unittest.TestCase):
 
     def test_one_workflow_for_every_target(self):
         backbone = ["verify_studies_exist", "verify_cluster_state", "pull_and_validate_study",
-                    "collect_valid_studies", "clone_live_database_into_standby", "import_into_standby_database",
-                    "create_derived_tables_in_standby_database", "transfer_deployment_color", "finalize_import_state"]
+                    "collect_valid_studies", "prepare_clickhouse_scaling", "clone_live_database_into_standby",
+                    "scale_clickhouse_up", "import_into_standby_database",
+                    "create_derived_tables_in_standby_database", "scale_clickhouse_down",
+                    "transfer_deployment_color", "finalize_import_state"]
         self.assertEqual(set(self.dag.task_ids), set(backbone) | {"report_failure"})
         for parent, child in zip(backbone, backbone[1:]):
             self.assertIn(parent, self.dag.get_task(child).upstream_task_ids)
-        self.assertEqual(self.dag.get_task("report_failure").upstream_task_ids, set(backbone))
+        self.assertEqual(self.dag.get_task("report_failure").upstream_task_ids,
+                         set(backbone) - {"prepare_clickhouse_scaling", "scale_clickhouse_up"})
 
     def test_worker_mounts_are_selected_for_each_target(self):
         import json
@@ -51,6 +55,7 @@ class ContainerizedTargetsTest(unittest.TestCase):
                         scheduled, PodGenerator.deserialize_model_dict(profile)).spec
                     long_database_task = task.task_id in {
                         "clone_live_database_into_standby",
+                        "scale_clickhouse_up",
                         "import_into_standby_database",
                         "create_derived_tables_in_standby_database",
                     }
@@ -67,6 +72,107 @@ class ContainerizedTargetsTest(unittest.TestCase):
                     claims = {v.persistent_volume_claim.claim_name for v in pod.spec.volumes if v.persistent_volume_claim}
                     self.assertEqual(claims, {"cdsi-curation-unpublished-s3-pvc"} if hgnc else
                                      {"testing-studies-s3-pvc", "cdsi-curation-unpublished-s3-pvc", "databricks-s3-pvc"})
+
+    def scheduler_allows(self, task_id, states):
+        from airflow.ti_deps.dep_context import DepContext
+        from airflow.ti_deps.deps.trigger_rule_dep import TriggerRuleDep
+        from unittest.mock import Mock
+
+        finished = [SimpleNamespace(task_id=name, task=self.dag.get_task(name), state=state)
+                    for name, state in states.items()
+                    if state in {"success", "failed", "upstream_failed", "skipped"}]
+        instance = Mock(task=self.dag.get_task(task_id), task_id=task_id, map_index=-1)
+        return TriggerRuleDep().is_met(instance, session=Mock(), dep_context=DepContext(finished_tis=finished))
+
+    def test_scale_down_runs_after_partial_scale_up_failure(self):
+        # GIVEN preparation succeeded but resizing timed out before import
+        states = {"prepare_clickhouse_scaling": "success", "scale_clickhouse_up": "failed",
+                  "import_into_standby_database": "upstream_failed",
+                  "create_derived_tables_in_standby_database": "upstream_failed"}
+
+        # WHEN / THEN Airflow schedules cleanup and continues to block promotion
+        self.assertTrue(self.scheduler_allows("scale_clickhouse_down", states))
+        states["scale_clickhouse_down"] = "success"
+        self.assertFalse(self.scheduler_allows("transfer_deployment_color", states))
+
+    def test_cleanup_waits_for_derived_work_even_after_an_import_failure(self):
+        # GIVEN capacity was increased, import failed, and derived work is not terminal
+        states = {"prepare_clickhouse_scaling": "success", "scale_clickhouse_up": "success",
+                  "import_into_standby_database": "failed",
+                  "create_derived_tables_in_standby_database": "running"}
+
+        # WHEN / THEN scaling down is blocked until all heavy work finishes
+        self.assertFalse(self.scheduler_allows("scale_clickhouse_down", states))
+        states["create_derived_tables_in_standby_database"] = "upstream_failed"
+        self.assertTrue(self.scheduler_allows("scale_clickhouse_down", states))
+
+    def test_successful_import_requires_successful_cleanup_before_transfer(self):
+        # GIVEN import and derived tables succeeded
+        states = {"prepare_clickhouse_scaling": "success", "scale_clickhouse_up": "success",
+                  "import_into_standby_database": "success",
+                  "create_derived_tables_in_standby_database": "success"}
+
+        # WHEN / THEN cleanup runs, and failed cleanup blocks the traffic swap
+        self.assertTrue(self.scheduler_allows("scale_clickhouse_down", states))
+        states["scale_clickhouse_down"] = "failed"
+        self.assertFalse(self.scheduler_allows("transfer_deployment_color", states))
+        states["scale_clickhouse_down"] = "success"
+        self.assertTrue(self.scheduler_allows("transfer_deployment_color", states))
+
+    def test_readiness_failure_blocks_import_and_cleanup_is_retryable(self):
+        # GIVEN configuration is valid but scale-up failed readiness checks
+        states = {"collect_valid_studies": "success", "prepare_clickhouse_scaling": "success",
+                  "scale_clickhouse_up": "failed"}
+
+        # WHEN / THEN no import runs, and Airflow retains scaling as a setup for reruns
+        self.assertFalse(self.scheduler_allows("import_into_standby_database", states))
+        setup_ids = {task.task_id for task in self.dag.get_task("import_into_standby_database").get_upstreams_only_setups()}
+        self.assertIn("scale_clickhouse_up", setup_ids)
+        cleanup = self.dag.get_task("scale_clickhouse_down")
+        self.assertTrue(cleanup.is_teardown)
+        self.assertTrue(cleanup.on_failure_fail_dagrun)
+        self.assertEqual(cleanup.retries, 2)
+
+    def test_scale_up_records_cleanup_intent_before_a_request_can_fail(self):
+        from unittest.mock import Mock
+
+        # GIVEN the API request might be accepted before its connection fails
+        saved = {}
+        plan = {"target": "public"}
+        ti = Mock()
+        ti.xcom_push.side_effect = lambda key, value: saved.update({key: value})
+        ti.xcom_pull.side_effect = lambda task_ids, key=None: plan if task_ids == "prepare_clickhouse_scaling" else saved.get(key)
+        up = self.dag.get_task("scale_clickhouse_up").python_callable
+        down = self.dag.get_task("scale_clickhouse_down").python_callable
+
+        # WHEN scale-up fails and Airflow invokes teardown
+        with patch("dags.containerized_scaling.scale", side_effect=[RuntimeError("readiness timeout"), None]) as scale:
+            with self.assertRaisesRegex(RuntimeError, "readiness timeout"):
+                up(ti=ti)
+            down(ti=ti)
+
+        # THEN cleanup still requests the small size
+        self.assertEqual(saved, {"scaling_requested": True})
+        self.assertEqual([call.kwargs["large"] for call in scale.call_args_list], [True, False])
+
+    def test_validation_only_run_never_loads_scaling_credentials_or_calls_api(self):
+        from unittest.mock import Mock
+        from dags.containerized_scaling import HEAVY_TASKS
+
+        # GIVEN neither importing nor derived-table creation will run
+        params = dict(self.dag.params, skip_tasks=sorted(HEAVY_TASKS))
+        ti = Mock()
+        ti.xcom_pull.return_value = None
+
+        # WHEN all three scaling tasks execute
+        with patch("dags.containerized_scaling.prepare_scaling") as prepare, patch("dags.containerized_scaling.scale") as scale:
+            self.dag.get_task("prepare_clickhouse_scaling").python_callable(params=params)
+            self.dag.get_task("scale_clickhouse_up").python_callable(ti=ti)
+            self.dag.get_task("scale_clickhouse_down").python_callable(ti=ti)
+
+        # THEN validation needs no scaling secret and performs no resize
+        prepare.assert_not_called()
+        scale.assert_not_called()
 
     def test_validation_only_hgnc_run(self):
         from airflow.exceptions import AirflowSkipException
