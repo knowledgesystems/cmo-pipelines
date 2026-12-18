@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 import runpy
 
@@ -19,9 +20,8 @@ def _configuration(target, large):
     scaler = runpy.run_path(str(SCALER))
     contents = CONFIG.read_bytes()
     config = json.loads(contents)
-    argv = [str(CONFIG), "-d", target, "--large" if large else "--small"]
-    if not large:
-        argv += ["--max-wait-seconds", "0"]
+    # A two-replica replacement took nine minutes before both hosts were stable.
+    argv = [str(CONFIG), "-d", target, "--large" if large else "--small", "--max-wait-seconds", "900"]
     args = scaler["make_parser"]().parse_args(argv)
     scaler["validate_args_or_exit"](config, args)
     service = config["database_to_clickhouse_service_map"][target]
@@ -44,9 +44,34 @@ def prepare_scaling(target):
     return _configuration(target, large=True)[3]
 
 
+def _log_replicas(scaler, config, args, phase, rows=None):
+    import requests
+
+    service = config["database_to_clickhouse_service_map"][args.database]
+    direction = "up" if args.large else "down"
+    target = scaler["find_service_parameters"](config, args)
+    # A failed diagnostic request must never prevent scale-down.
+    try:
+        capacity = scaler["current_capacity"](config, args)
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        capacity = "unavailable"
+    try:
+        if rows is None:
+            rows = scaler["replica_memory"](config, args, timeout=30)
+        memory = ", ".join(sorted(f"{row['host']}={int(row['value']) / 2**30:.2f} GiB" for row in rows))
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        memory = ""
+    logging.info(
+        "ClickHouse %s %s scale-%s | target %s x %s GiB | Cloud: %s | max_server_memory_usage: %s",
+        service, phase, direction, target["replica_count"], target["memory_gb"], capacity, memory or "unavailable",
+    )
+
+
 def scale(plan, large):
     # A Secret update must not redirect cleanup to a different service or size.
     scaler, config, args, current = _configuration(plan["target"], large)
     if current != plan:
         raise RuntimeError("ClickHouse scaling configuration changed during the run; reconcile capacity manually")
-    scaler["scale_service"](config, args)
+    _log_replicas(scaler, config, args, "before")
+    ready = scaler["scale_service"](config, args)
+    _log_replicas(scaler, config, args, "after", ready)

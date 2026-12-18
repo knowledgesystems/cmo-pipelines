@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# WARNING: The CMO image includes this legacy wrapper, but import_containerized_dag
+# calls metaImport.py directly. Its scale_clickhouse_up task owns scale-up.
+
 # Script for running arbitrary import
 # Consists of the following:
 # - Import of cancer types

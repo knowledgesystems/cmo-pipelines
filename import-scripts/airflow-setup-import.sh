@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# WARNING: Only the legacy import DAG runs this setup. import_containerized_dag
+# runs validation and import in Core workers without this wrapper.
+
 # Generic pre-import setup
 # - Determines correct importer JAR (color-specific for blue/green importers)
 # - Runs DB version check

@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# WARNING: import_containerized_dag bypasses this legacy wrapper. It runs
+# metaImport.py derive-tables directly and scales down in scale_clickhouse_down.
+
 # Script for creating derived tables in ClickHouse DB
 # Consists of the following:
 # - Download derived table SQL files from GitHub

@@ -34,6 +34,11 @@ def replicas(*hosts, memory_gb=48):
     return Mock(ok=True, json=Mock(return_value={"data": rows}))
 
 
+def cloud(size):
+    service = dict(numReplicas=2, minReplicaMemoryGb=size, maxReplicaMemoryGb=size, state="running")
+    return Mock(json=Mock(return_value={"result": service}))
+
+
 class ScalingTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -51,14 +56,25 @@ class ScalingTests(unittest.TestCase):
         for target in self.config["database_identifier_list"]:
             with self.subTest(target=target):
                 plan = scaling.prepare_scaling(target)
-                with patch("requests.patch") as update, patch("requests.get", return_value=replicas("a", "b")) as query, \
-                        patch("time.sleep"):
+                small, large = replicas("a", "b", memory_gb=28), replicas("c", "d", memory_gb=43)
+                snapshots = [cloud(32), small, large, large, large, cloud(48),
+                             cloud(48), large, large, small, replicas("a", memory_gb=28),
+                             small, small, small, cloud(32)]
+                with patch("requests.patch") as update, patch("requests.get", side_effect=snapshots), \
+                        patch("time.sleep"), self.assertLogs(level="INFO") as logs:
                     # WHEN the DAG scales up, then cleans up
                     scaling.scale(plan, large=True)
                     scaling.scale(plan, large=False)
 
                 # THEN all three readiness polls precede a return to the small size
-                self.assertEqual(query.call_count, 3)
+                self.assertEqual(len(logs.output), 4)
+                for line, phase, size, host in zip(logs.output,
+                        ["before scale-up", "after scale-up", "before scale-down", "after scale-down"],
+                        [32, 48, 48, 32], ["a=28.00", "c=43.00", "c=43.00", "a=28.00"]):
+                    self.assertIn(phase, line)
+                    self.assertIn(f"2 replicas, {size} GiB", line)
+                    self.assertIn(host, line)
+                    self.assertNotIn("test-secret", line)
                 self.assertEqual(update.call_count, 2)
                 self.assertTrue(all(call.args[0].endswith(f"/service-{target}/replicaScaling")
                                     for call in update.call_args_list))
@@ -88,9 +104,10 @@ class ScalingTests(unittest.TestCase):
 
     def test_partial_or_unstable_replicas_delay_import_readiness(self):
         # GIVEN incomplete responses, a connection error, and a replaced replica
-        responses = [replicas("a"), replicas(), replicas("a", "a"),
+        responses = [cloud(32), replicas("a", "b", memory_gb=28),
+                     replicas("a"), replicas(), replicas("a", "a"),
                      replicas("a", "b", memory_gb=32), requests.ConnectionError(),
-                     replicas("a", "b"), replicas("a", "c"), replicas("a", "c"), replicas("a", "c")]
+                     replicas("a", "b"), replicas("a", "c"), replicas("a", "c"), replicas("a", "c"), cloud(48)]
         plan = scaling.prepare_scaling("public")
 
         # WHEN scaling waits for readiness
@@ -119,8 +136,20 @@ class ScalingTests(unittest.TestCase):
         response.raise_for_status.side_effect = requests.HTTPError("503")
 
         # WHEN / THEN cleanup fails visibly
-        with patch("requests.patch", return_value=response), self.assertRaises(requests.HTTPError):
+        with patch("requests.get", side_effect=requests.Timeout), \
+                patch("requests.patch", return_value=response), self.assertRaises(requests.HTTPError):
             scaling.scale(plan, large=False)
+
+    def test_scale_down_fails_if_cloud_accepts_but_replicas_stay_large(self):
+        # GIVEN Cloud accepts the smaller size and both hosts still have the large settings
+        plan = scaling.prepare_scaling("public")
+        with patch("requests.patch") as update, patch("requests.get", side_effect=[
+                cloud(48), replicas("a", "b"), replicas("a", "b")]), \
+                patch("time.monotonic", side_effect=[0, 0, 900, 900]), patch("time.sleep"):
+            # WHEN / THEN cleanup times out so Airflow can retry it
+            with self.assertRaisesRegex(RuntimeError, "not ready within"):
+                scaling.scale(plan, large=False)
+        update.assert_called_once()
 
     def test_validation_or_transfer_only_runs_do_not_need_scaling(self):
         # GIVEN both heavy stages are disabled

@@ -14,7 +14,7 @@ def make_parser():
     parser.add_argument("-d", "--database", type=str, required=True, help="short name of database for import {public, genie, msk, triage}")
     parser.add_argument("-l", "--large", action="store_true", help="scale database to import(larger) size")
     parser.add_argument("-s", "--small", action="store_true", help="scale database to non-import(standard) size")
-    parser.add_argument("-w", "--max-wait-seconds", type=int, default=600, help="maximum seconds to wait for scaling (0 skips the check). scale-up fails on timeout")
+    parser.add_argument("-w", "--max-wait-seconds", type=int, default=600, help="maximum seconds to wait for scaling before failing (0 skips the check)")
     return parser
 
 def read_config(config_filepath):
@@ -42,7 +42,7 @@ def validate_args_or_exit(config, args):
     if not (args.large ^ args.small):
         raise RuntimeError(f"it is required to choose either --small or --large")
 
-def scaled_hosts(config, args, target, timeout):
+def replica_memory(config, args, timeout):
     service = config['database_to_clickhouse_service_map'][args.database]
     url = config['clickhouse_service_to_max_memory_query_url'][service]
     auth = (config['conf_map']['api_key_id'], config['conf_map']['api_key_secret'])
@@ -50,13 +50,15 @@ def scaled_hosts(config, args, target, timeout):
         response = requests.get(url, auth=auth, timeout=timeout)
     except (requests.Timeout, requests.ConnectionError) as error:
         print(f"Replica query failed ({type(error).__name__})")
-        return set()
+        return []
     if not response.ok:
         print(f"Replica query returned HTTP {response.status_code}")
-        return set()
+        return []
 
     # The saved clusterAllReplicas query returns one memory setting per host.
-    rows = response.json()['data']
+    return response.json()['data']
+
+def scaled_hosts(rows, target):
     hosts = {row['host'] for row in rows}
     if len(hosts) != target['replica_count'] or len(rows) != len(hosts):
         print(f"Expected {target['replica_count']} distinct replicas, received {len(hosts)} in {len(rows)} rows")
@@ -75,29 +77,38 @@ def wait_for_scaling_to_complete(config, args, target):
     deadline = time.monotonic() + args.max_wait_seconds
     previous_hosts = set()
     consecutive_polls = 0
-    required_polls = 3 if args.large else 1
+    # During either resize a complete pair can briefly appear before one host drops out.
+    required_polls = 3
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        hosts = scaled_hosts(config, args, target, timeout=min(30, remaining))
+        rows = replica_memory(config, args, timeout=min(30, remaining))
+        hosts = scaled_hosts(rows, target)
         consecutive_polls = consecutive_polls + 1 if hosts == previous_hosts else 1
         previous_hosts = hosts
         if hosts:
             print(f"Ready replicas {sorted(hosts)} (poll {consecutive_polls}/{required_polls})")
             if consecutive_polls >= required_polls and time.monotonic() <= deadline:
-                print("scaling done")
-                return
+                return rows
         time.sleep(max(0, min(10, deadline - time.monotonic())))
-    if args.large:
-        raise RuntimeError(f"ClickHouse replicas for {args.database} were not ready within {args.max_wait_seconds}s")
+    raise RuntimeError(f"ClickHouse replicas for {args.database} were not ready within {args.max_wait_seconds}s")
 
 def clickhouse_cloud_service_url(config, args):
     service = config['database_to_clickhouse_service_map'][args.database]
     service_id = config['clickhouse_service_to_id_map'][service]
     org_id = config['conf_map']['organization_id']
     clickhouse_cloud_api_base_url = config['conf_map']['clickhouse_cloud_api_base_url']
-    return f"{clickhouse_cloud_api_base_url}/organizations/{org_id}/services/{service_id}/replicaScaling"
+    return f"{clickhouse_cloud_api_base_url}/organizations/{org_id}/services/{service_id}"
+
+def current_capacity(config, args):
+    auth = (config['conf_map']['api_key_id'], config['conf_map']['api_key_secret'])
+    response = requests.get(clickhouse_cloud_service_url(config, args), auth=auth, timeout=15)
+    response.raise_for_status()
+    service = response.json()['result']
+    low, high = service['minReplicaMemoryGb'], service['maxReplicaMemoryGb']
+    size = str(low) if low == high else f"{low}-{high}"
+    return f"{service['numReplicas']} replicas, {size} GiB each, {service['state']}"
 
 def find_service_parameters(config, args) -> {}:
     service = config['database_to_clickhouse_service_map'][args.database]
@@ -110,7 +121,7 @@ def find_service_parameters(config, args) -> {}:
     return {'memory_gb' : memory_gb, 'replica_count' : replica_count}
 
 def scale_service(config, args):
-    url = clickhouse_cloud_service_url(config, args)
+    url = clickhouse_cloud_service_url(config, args) + "/replicaScaling"
     api_key_id = config['conf_map']['api_key_id']
     api_key_secret = config['conf_map']['api_key_secret']
     service_parameters = find_service_parameters(config, args)
@@ -129,7 +140,7 @@ def scale_service(config, args):
         timeout=30,
     )
     response.raise_for_status()
-    wait_for_scaling_to_complete(config, args, service_parameters)
+    return wait_for_scaling_to_complete(config, args, service_parameters)
 
 if __name__ == "__main__":
     parser = make_parser()
